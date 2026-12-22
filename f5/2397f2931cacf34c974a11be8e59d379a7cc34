@@ -1,0 +1,19 @@
+LICENSE
+  s_9a04d7b607deb0::t_b65675fb05cf5c 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f52397f2931cacf34c974a11be8e59d379a7cc34",
+  "prompts": {},
+  "sessions": {
+    "s_9a04d7b607deb0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_9a04d7b607deb0",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
