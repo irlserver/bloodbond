@@ -1,0 +1,82 @@
+/// Moves queued packets from the links to their sockets.
+namespace srtla_send
+
+const PACKET_LOG: str = "srtla_send::sender::packet_handler"
+
+/// Sends everything link `i` has queued. If the socket refuses, the link goes into recovery.
+///
+/// Taking the batch already counts its packets as in flight, and only recovery clears that again, so
+/// every flush must come through here. What a partial send left over is dropped on purpose: the link
+/// is being reset, and SRT resends the hole over whichever links are healthy.
+pub fn Uplinks.flush(mut u: Uplinks, i: u64, what: str, now_ms: u64) needs { UplinkIo } {
+    let batch = u.links[i].take_batch(now_ms)
+    if !batch.is_empty() {
+        try {
+            u.sockets[i].send_batch(batch, now_ms)?
+        } catch {
+            e => {
+                std.Log.log(.Warn, PACKET_LOG, "${u.links[i].label}: $what failed, marking for recovery: ${e.text()}")
+                u.links[i].recycle_batch(move batch)
+                u.recover(i)
+                return
+            }
+        }
+    }
+    u.links[i].recycle_batch(move batch)
+}
+
+/// Queues one packet from the encoder on link `to`, and flushes when that fills its batch.
+///
+/// Changing links does not flush the previous one. Each link fills its own batch and empties it in
+/// one system call, so spreading packets over links costs nothing extra.
+pub fn Uplinks.forward(mut u: Uplinks, to: u64, packet: [u8], seq: Option<u32>, now_ms: u64) needs { UplinkIo } {
+    if u.last_selected != .Some(to) {
+        if std.Log.enabled(.Debug, PACKET_LOG) { u.log_switch(to, seq) }
+        u.last_selected = .Some(to)
+    }
+    let full = u.links[to].queue_data_packet(packet, seq, now_ms)
+    if seq is .Some(s) { u.tracker.insert(s, u.links[to].conn_id, now_ms) }
+    if !full { return }
+
+    // Whatever other links still hold was routed earlier and carries lower sequences. Left for the
+    // timer it would arrive behind this batch and be reported lost.
+    for i in 0..u.links.len() {
+        if i != to && u.links[i].has_batch_work() { u.flush(i, "ordering flush", now_ms) }
+    }
+    u.flush(to, "batch flush", now_ms)
+}
+
+priv fn Uplinks.log_switch(u: Uplinks, to: u64, seq: Option<u32>) needs { std.Log } {
+    let seq_text = if seq is .Some(s) { "Some($s)" } else { "None" }
+    let label: view str = u.links[to].label
+    match u.last_selected {
+        .None => std.Log.log(.Debug, PACKET_LOG, "Initial connection selected: $label (seq: $seq_text)")
+        .Some(from) if from < u.links.len() => {
+            std.Log.log(.Debug, PACKET_LOG, "Connection switch: ${u.links[from].label} → $label (seq: $seq_text)")
+        }
+        .Some(_) => {}
+    }
+}
+
+/// Sends copies of a data packet on links that are held out of the rotation, about one packet in a
+/// hundred.
+///
+/// Such a link carries no payload, so nothing else would show whether it can deliver packets of this
+/// size again. The receiver drops the copy, so losing it harms nothing. The tracker is not told,
+/// because a NAK must still go to the link that carried the packet itself.
+pub fn Uplinks.send_probes(mut u: Uplinks, carrier: u64, packet: [u8], seq: u32, now_ms: u64) needs { UplinkIo } {
+    for i in 0..u.links.len() {
+        if i == carrier { continue }
+        let .Some(full) = u.links[i].maybe_queue_probe_packet(packet, seq, now_ms) else { continue }
+        if std.Log.enabled(.Trace, PACKET_LOG) {
+            std.Log.log(.Trace, PACKET_LOG, "${u.links[i].label}: sending duplicate probe (seq $seq)")
+        }
+        if full { u.flush(i, "probe batch flush", now_ms) }
+    }
+}
+
+pub fn Uplinks.flush_all(mut u: Uplinks, now_ms: u64) needs { UplinkIo } {
+    for i in 0..u.links.len() {
+        if u.links[i].has_batch_work() { u.flush(i, "periodic batch flush", now_ms) }
+    }
+}

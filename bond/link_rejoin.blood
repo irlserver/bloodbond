@@ -1,0 +1,121 @@
+/// Holding links out on quality, and how a link that was held out gets its share back.
+namespace bond
+
+/// The share of its score a link competes with `now_ms - ramp_start_ms` into its ramp, rising in a
+/// straight line from `STALL_REJOIN_RAMP_FLOOR` to 1. A start or a length of 0 means no ramp.
+///
+/// A link that was held out has nothing in flight, and its window has grown because no traffic means no
+/// loss. It therefore outranks every working link and would take the whole stream at once. A marginal
+/// link then fills up, stalls and is held out again, for ever. The ramp makes it earn its share under
+/// a load that grows.
+@inline
+pub fn rejoin_ramp_multiplier(ramp_start_ms: u64, ramp_ms: u64, now_ms: u64) -> f64 {
+    if ramp_start_ms == 0 || ramp_ms == 0 { return 1.0 }
+    let elapsed_ms = now_ms.saturating_sub(ramp_start_ms)
+    if elapsed_ms >= ramp_ms { return 1.0 }
+    STALL_REJOIN_RAMP_FLOOR + (1.0 - STALL_REJOIN_RAMP_FLOOR) * (elapsed_ms.to_f64() / ramp_ms.to_f64())
+}
+
+/// What to multiply the rejoin wait by when a link stalls again.
+///
+/// A drained link proves delivery with its probes alone, so one that cannot carry its share still
+/// passes the wait every time. The wait doubles whenever a rejoin did not last `probation_ms`, and
+/// starts over once one did. A `released_at_ms` of 0 means the link has never rejoined.
+pub fn stall_rejoin_backoff_next(backoff: u32, released_at_ms: u64, held_for_ms: u64, probation_ms: u64) -> u32 {
+    if released_at_ms == 0 || held_for_ms >= probation_ms { return 1 }
+    std.num.min(std.num.max(backoff, 1).saturating_mul(2), STALL_REJOIN_BACKOFF_MAX)
+}
+
+/// Whether a packet with this round trip could still arrive within the receiver's buffer of
+/// `budget_ms`, taking half the round trip as the way there.
+///
+/// A keepalive gets through a path that is far too slow for video, so proof has to be fast as well as
+/// recent. An unknown buffer (0) or round trip is no reason to refuse it.
+@inline
+pub fn delivery_proof_is_timely(rtt_ms: f64, budget_ms: u32) -> bool {
+    if budget_ms == 0 || rtt_ms <= 0.0 { return true }
+    rtt_ms / 2.0 <= budget_ms.to_f64()
+}
+
+/// The share of its score the link competes with now. 1 when no ramp is running.
+@inline
+pub fn Link.rejoin_ramp_multiplier(l: Link, now_ms: u64) -> f64 {
+    bond.rejoin_ramp_multiplier(l.stall_rejoin_ramp_start_ms, l.stall_rejoin_ramp_ms, now_ms)
+}
+
+@inline
+pub fn Link.is_rejoin_ramping(l: Link, now_ms: u64) -> bool { l.rejoin_ramp_multiplier(now_ms) < 1.0 }
+
+/// Starts the ramp, unless one is running. Restarting it whenever a verdict flaps would keep the link
+/// at the bottom of the ramp for as long as the flapping lasts.
+pub fn Link.arm_rejoin_ramp(mut l: Link, now_ms: u64, ramp_ms: u64, from_stall_gate: bool) {
+    if l.is_rejoin_ramping(now_ms) { return }
+    l.stall_rejoin_ramp_start_ms = now_ms
+    l.stall_rejoin_ramp_ms = ramp_ms
+    l.stall_rejoin_ramp_from_stall_gate = from_stall_gate
+}
+
+pub fn Link.clear_rejoin_ramp(mut l: Link) {
+    l.stall_rejoin_ramp_start_ms = 0
+    l.stall_rejoin_ramp_ms = 0
+    l.stall_rejoin_ramp_from_stall_gate = false
+}
+
+/// Records the result of a sole-carrier election. `handover` says that the role moved from one link to
+/// another, and `eligible_loser` that this link lost and is held out.
+pub fn Link.set_sole_carrier(
+    mut l: Link
+    won: bool
+    handover: bool
+    eligible_loser: bool
+    now_ms: u64
+    ramp_ms: u64
+) needs { std.Log } {
+    if !won {
+        l.sole_carrier = false
+        if handover { l.sole_carrier_since_ms = 0 }
+        l.sole_carrier_excluded = eligible_loser
+        return
+    }
+    if l.sole_carrier_excluded { l.arm_rejoin_ramp(now_ms, ramp_ms, false) }
+    l.sole_carrier_excluded = false
+    if l.sole_carrier { return }
+    if std.Log.enabled(.Debug, STALL_LOG) {
+        std.Log.log(.Debug, STALL_LOG, "${l.label}: elected sole carrier (every link is quality gated)")
+    }
+    l.sole_carrier = true
+    if handover || l.sole_carrier_since_ms == 0 { l.sole_carrier_since_ms = now_ms }
+    if handover { l.sole_carrier_elections += 1 }
+}
+
+/// Ends the election for this link. If that lets it back in, it returns on a ramp.
+pub fn Link.release_sole_carrier(mut l: Link, now_ms: u64, ramp_ms: u64) {
+    if l.sole_carrier_excluded { l.arm_rejoin_ramp(now_ms, ramp_ms, false) }
+    l.sole_carrier_excluded = false
+    l.sole_carrier = false
+}
+
+/// Holds the link out on quality, or lets it back in on a ramp.
+pub fn Link.set_quality_excluded(mut l: Link, excluded: bool, now_ms: u64, ramp_ms: u64) {
+    if l.quality_excluded && !excluded { l.arm_rejoin_ramp(now_ms, ramp_ms, false) }
+    l.quality_excluded = excluded
+}
+
+/// Whether the link is too late or too lossy for payload while another link can carry it.
+@inline
+pub fn Link.is_late_for_exclusion(l: Link) -> bool { l.loss_degraded || (l.weak && l.weak_for_delay) }
+
+/// Whether the link may carry a packet that has to arrive. The caller checks its load.
+@inline
+pub fn Link.is_eligible_for_priority_override(l: Link, now_ms: u64) -> bool {
+    l.connected && l.is_schedulable() && !l.is_timed_out(now_ms) && !l.stall_gated && !l.quality_excluded
+}
+
+/// Clears what only enhanced mode maintains, so that nothing stays frozen after a change to classic. A
+/// running ramp stays: classic ignores it, and it still applies if the mode changes back.
+pub fn Link.clear_quality_gate_state(mut l: Link) {
+    l.quality_excluded = false
+    l.sole_carrier = false
+    l.sole_carrier_excluded = false
+    l.sole_carrier_since_ms = 0
+}

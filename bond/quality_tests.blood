@@ -1,0 +1,54 @@
+namespace bond
+
+/// The multiplier of a link that registered 35 s ago and lost a packet `ago_ms` ago.
+fn quality_after_loss(ago_ms: u64, burst: i32) -> f64 {
+    let l = test_link(1_000_000)
+    l.reconnection.connection_established_ms = 965_000
+    l.congestion.nak_count = 1
+    l.congestion.nak_burst_count = burst
+    l.congestion.last_nak_time_ms = 1_000_000 - ago_ms
+    calculate_quality_multiplier(l, 1_000_000)
+}
+
+test "a link without losses earns a bonus" {
+    let l = test_link(1_000_000)
+    assert calculate_quality_multiplier(l, 1_000_000) == 1.1
+    l.reconnection.connection_established_ms = 965_000
+    assert calculate_quality_multiplier(l, 1_000_000) == 1.1
+}
+
+test "the penalty for a loss fades" {
+    assert near(quality_after_loss(500, 0), 0.6106, 0.0001)
+    assert near(quality_after_loss(2_000, 0), 0.8161, 0.0001)
+    assert near(quality_after_loss(5_000, 0), 0.9590, 0.0001)
+    assert near(quality_after_loss(15_000, 0), 0.9997, 0.0001)
+}
+
+test "a recent burst of losses costs more" {
+    assert near(quality_after_loss(2_000, 5), 0.8161 * 0.7, 0.0001)
+    assert near(quality_after_loss(2_000, 4), 0.8161, 0.0001)
+    assert near(quality_after_loss(3_000, 5), 0.8884, 0.0001)
+}
+
+test "a new link is only lightly penalised for losses" {
+    let l = test_link(1_000_000)
+    l.congestion.nak_count = 5
+    l.congestion.nak_burst_count = 5
+    l.congestion.last_nak_time_ms = 1_000_000
+    assert calculate_quality_multiplier(l, 1_029_999) == 0.98
+    assert near(calculate_quality_multiplier(l, 1_030_000), 1.0, 0.0001)
+}
+
+/// What a loss-free link with this round trip earns on top of the clean bonus.
+fn quality_rtt_factor(rtt_ms: f64) -> f64 {
+    let l = test_link(1_000_000)
+    l.reconnection.connection_established_ms = 965_000
+    for _ in 0..16u64 { l.rtt.kalman_rtt.update(rtt_ms) }
+    calculate_quality_multiplier(l, 1_000_000) / 1.1
+}
+
+test "a short round trip earns a small bonus and a long one costs nothing" {
+    assert near(quality_rtt_factor(20.0), 1.03, 0.0001)
+    assert near(quality_rtt_factor(198.0), 200.0 / 198.0, 0.001)
+    assert near(quality_rtt_factor(800.0), 1.0, 0.0001)
+}

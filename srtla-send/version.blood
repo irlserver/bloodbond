@@ -1,0 +1,23 @@
+/// The line `--version` prints. Control panels run the program with `-v` and show it as it is.
+namespace srtla_send
+
+/// Where a build came from. An empty field is not known.
+pub struct BuildInfo {
+    pub version: str
+    pub branch: str = ""
+    pub commit: str = ""
+    /// `-dirty`, or empty.
+    pub dirty: str = ""
+}
+
+/// `0.1.0 (main@abc1234-dirty) [srtla_send]`. The part in parentheses needs a commit to name, so a
+/// build without one leaves it out, and a branch alone is dropped because it identifies nothing.
+pub fn BuildInfo.line(b: BuildInfo) -> str {
+    if b.commit.is_empty() { return "${b.version} [srtla_send]" }
+    let at = if b.branch.is_empty() { "" } else { "${b.branch}@" }
+    "${b.version} ($at${b.commit}${b.dirty}) [srtla_send]"
+}
+
+pub fn version_line() -> str {
+    BuildInfo { version: BUILD_VERSION, branch: BUILD_BRANCH, commit: BUILD_COMMIT, dirty: BUILD_DIRTY }.line()
+}

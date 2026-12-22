@@ -1,0 +1,62 @@
+namespace srtla_send
+
+/// The complaint about a config file, or an empty text when it is fine.
+priv fn config_problem(text: str) -> str {
+    try { let _ = parse_config(text)?; "" } catch { ConfigError { text: problem } => problem }
+}
+
+test "keys that are absent stay unset" {
+    assert parse_config("")? == Tuning {}
+    assert parse_config("mode = \"classic\"")? == Tuning { mode: .Some(.Classic) }
+}
+
+test "every key is read" {
+    let text = r"
+        mode = 'enhanced'
+        no_quality = true
+        no_stall_deselect = false
+        stall_min_in_flight = 64
+        stall_ack_stale_ms = 1500
+        conn_timeout_ms = 8_000
+        listen_addr = '::1' # comment
+    "
+    assert parse_config(text)? == Tuning {
+        mode: .Some(.Enhanced), no_quality: .Some(true), no_stall_deselect: .Some(false)
+        stall_min_in_flight: .Some(64), stall_ack_stale_ms: .Some(1500), conn_timeout_ms: .Some(8000)
+        listen_addr: .Some(.V6(std.sys.Ipv6Addr.LOCALHOST))
+    }
+}
+
+test "a byte order mark is skipped and Windows line ends are fine" {
+    assert parse_config("\u{feff}no_quality = true\r\nconn_timeout_ms = 5000\r\n")?.conn_timeout_ms == .Some(5000)
+}
+
+test "an unknown key is refused and shown in its line" {
+    assert config_problem("no_quality = true\nswitch_hysteresis = 1.2\n") == "TOML parse error at line 2, column 1\n"
+        .concat("  |\n2 | switch_hysteresis = 1.2\n  | ^^^^^^^^^^^^^^^^^\n")
+        .concat("unknown field `switch_hysteresis`, expected one of `mode`, `no_quality`, `no_stall_deselect`, ")
+        .concat("`stall_min_in_flight`, `stall_ack_stale_ms`, `conn_timeout_ms`, `listen_addr`\n")
+    assert config_problem("[bond]\nmode = 'classic'").contains("unknown field `bond`")
+}
+
+test "a value that does not fit its key is refused" {
+    assert config_problem("mode = 'fastest'").contains("invalid mode 'fastest': use classic or enhanced")
+    assert config_problem("no_quality = 1").contains("invalid type: integer `1`, expected a boolean")
+    assert config_problem("mode = true").contains("invalid type: boolean `true`, expected a string")
+    assert config_problem("conn_timeout_ms = -1").contains("invalid value: integer `-1`, expected u64")
+    assert config_problem("conn_timeout_ms = 1.0").contains("invalid type: floating point `1.0`, expected u64")
+    assert config_problem("stall_min_in_flight = 2147483648").contains("integer `2147483648`, expected i32")
+    assert parse_config("stall_min_in_flight = -2147483648")?.stall_min_in_flight == .Some(std.i32.MIN)
+    assert config_problem("listen_addr = 'localhost'").contains("invalid IP address syntax")
+    assert config_problem("mode.x = 1").contains("invalid type: map, expected a string")
+}
+
+test "text that is not TOML is refused with its place" {
+    assert config_problem("mode = classic") == "TOML parse error at line 1, column 8\n"
+        .concat("  |\n1 | mode = classic\n  |        ^\ninvalid string\nexpected `\"`, `'`\n")
+    assert config_problem("mode 'classic'").contains("expected `.`, `=`")
+    assert config_problem("mode = 'é").contains("line 1, column 10")
+    assert config_problem("mode = 'classic'\nmode = 'classic'").contains("line 2, column 1")
+    assert config_problem("mode = 'classic'\nmode = 'classic'").contains("duplicate key `mode` in document root")
+    assert config_problem("mode = 'classic'\n[mode]").contains("invalid table header\nduplicate key `mode`")
+}

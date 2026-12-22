@@ -1,0 +1,53 @@
+/// Names for the descriptors the event loop waits on: what kind of thing woke up, and which one.
+namespace srtla_send
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Encoder
+    Uplink { generation: u64 }
+    Signal
+    Stdin
+    Priority
+    ControlListener
+    ControlClient { id: u64 }
+    MetricsListener
+    MetricsClient { id: u64 }
+    /// A name lookup finished on its worker.
+    Lookup
+}
+
+priv const KIND_SHIFT: u64 = 56
+priv const ID_MASK: u64 = (1 << KIND_SHIFT) - 1
+
+pub fn Source.token(s: Source) -> std.sys.Token {
+    let (kind, id): (u64, u64) = match s {
+        .Encoder => (1, 0)
+        .Uplink { generation } => (2, generation)
+        .Signal => (3, 0)
+        .Stdin => (4, 0)
+        .Priority => (5, 0)
+        .ControlListener => (6, 0)
+        .ControlClient { id } => (7, id)
+        .MetricsListener => (8, 0)
+        .MetricsClient { id } => (9, id)
+        .Lookup => return std.sys.WAKE_TOKEN
+    }
+    std.sys.Token { raw: kind << KIND_SHIFT | id & ID_MASK }
+}
+
+pub fn Source.from_token(t: std.sys.Token) -> Option<Source> {
+    if t == std.sys.WAKE_TOKEN { return .Some(.Lookup) }
+    let id = t.raw & ID_MASK
+    match t.raw >> KIND_SHIFT {
+        1 => .Some(.Encoder)
+        2 => .Some(.Uplink { generation: id })
+        3 => .Some(.Signal)
+        4 => .Some(.Stdin)
+        5 => .Some(.Priority)
+        6 => .Some(.ControlListener)
+        7 => .Some(.ControlClient { id })
+        8 => .Some(.MetricsListener)
+        9 => .Some(.MetricsClient { id })
+        _ => .None
+    }
+}

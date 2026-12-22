@@ -1,0 +1,221 @@
+/// Writes log lines to standard output, filtered by `RUST_LOG`.
+///
+/// `RUST_LOG` is a comma list of directives: a level (`info`, or 0 to 5), a target (`srtla_send`), or
+/// both (`srtla_core::selection=debug`). A target covers everything that starts with it, and the
+/// longest one that matches a line decides. With no usable directive only errors are logged.
+namespace srtla_send
+
+/// The levels, each at the index that is its verbosity.
+priv const LOG_LEVEL_NAMES: [str; 6] = ["off", "error", "warn", "info", "debug", "trace"]
+
+priv struct LogRule {
+    /// Start of the targets this covers. Empty covers all of them.
+    target: str
+    /// How much is logged: 0 is nothing, 1 is errors and 5 is everything.
+    verbosity: u8
+}
+
+pub struct LogFilter {
+    /// Longest target first, so the first rule that matches decides.
+    priv rules: Vec<LogRule> = []
+    /// The most any rule allows, which settles most questions without looking at targets.
+    priv most: u8 = 0
+}
+
+pub struct LogOptions {
+    pub filter: LogFilter
+    pub color: bool
+}
+
+/// Reads `RUST_LOG` and `NO_COLOR`, and reports directives it cannot use on standard error.
+///
+/// Color does not depend on standard output being a terminal.
+pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Stdio } {
+    let (filter, rejected) = LogFilter.parse(std.sys.Env.var("RUST_LOG") ?? "")
+    for line in rejected { std.sys.Stdio.eprintln(line) }
+    LogOptions { filter, color: (std.sys.Env.var("NO_COLOR") ?? "").is_empty() }
+}
+
+/// The filter `text` describes, and a complaint for each directive that means nothing.
+pub fn LogFilter.parse(text: str) -> (LogFilter, Vec<str>) {
+    let filter = LogFilter {}
+    let rejected: Vec<str> = []
+    let usable: u64 = 0
+    for directive in text.split(",") {
+        if directive.is_empty() { continue }
+        try {
+            if parse_log_rule(directive)? is .Some(rule) { filter.add(move rule) }
+            usable += 1
+        } catch {
+            BadLogDirective { reason } => rejected.push("ignoring `$directive`: $reason")
+        }
+    }
+    if usable == 0 { filter.add(LogRule { target: "", verbosity: 1 }) }
+    (filter, rejected)
+}
+
+/// Adds a rule, replacing one for the same target, and keeps the longest target first.
+priv fn LogFilter.add(mut f: LogFilter, move rule: LogRule) {
+    f.most = std.num.max(f.most, rule.verbosity)
+    f.rules.retain({ r => r.target != rule.target })
+    f.rules.push(move rule)
+    f.rules.sort_by({ (a: LogRule, b: LogRule) -> Ordering => b.target.len().cmp(a.target.len()) })
+}
+
+/// Whether a line at `level` from `target` is logged.
+@inline
+pub fn LogFilter.allows(f: LogFilter, level: std.log.Level, target: str) -> bool {
+    let needed = log_verbosity(level)
+    if needed > f.most { return false }
+    for rule in f.rules {
+        if target.starts_with(rule.target) { return needed <= rule.verbosity }
+    }
+    false
+}
+
+@inline
+priv fn log_verbosity(level: std.log.Level) -> u8 {
+    match level { .Error => 1, .Warn => 2, .Info => 3, .Debug => 4, .Trace => 5 }
+}
+
+priv struct BadLogDirective { reason: str }
+
+/// Reads one directive. `.None` is a valid one that selects spans, which this program never opens.
+priv fn parse_log_rule(directive: str) -> Option<LogRule> fails { BadLogDirective } {
+    let text = directive.trim()
+    let malformed = "invalid filter directive"
+    let letters = text.chars()
+    let first = letters.next() ?? fail BadLogDirective { reason: malformed }
+    if !std.text.is_alphanumeric(first) && !"[-:_".contains(std.text.from_scalar(first)) {
+        fail BadLogDirective { reason: malformed }
+    }
+    let split = text.find_byte_from(0, { b => b == '=' || b == '[' }) ?? text.len()
+    if split == text.len() {
+        return .Some(match parse_log_verbosity(directive) {
+            .Some(verbosity) => LogRule { target: "", verbosity }
+            .None => LogRule { target: directive.clone(), verbosity: 5 }
+        })
+    }
+    // Positions come from the trimmed text but cut the untrimmed one. So in `info, warn` the
+    // second one names a target " warn", which matches nothing.
+    if !directive.is_char_boundary(split) || !directive.is_char_boundary(split + 1) {
+        fail BadLogDirective { reason: malformed }
+    }
+    if text.byte(split) == '[' {
+        let close = text.rfind("]") ?? fail BadLogDirective { reason: malformed }
+        let after = text[close + 1..]
+        if text[split..close].contains("{}") || !after.is_empty() && !after.starts_with("=") {
+            fail BadLogDirective { reason: malformed }
+        }
+        if !after.is_empty() { log_directive_level(after)? }
+        return .None
+    }
+    .Some(LogRule { target: directive[..split].clone(), verbosity: log_directive_level(directive[split..])? })
+}
+
+/// The level in `=info`. Nothing after the sign is everything.
+priv fn log_directive_level(text: str) -> u8 fails { BadLogDirective } {
+    let name = text[1..]
+    if name.is_empty() { return 5 }
+    parse_log_verbosity(name) ?? {
+        let names = "\"${std.text.join([n.clone() for n in LOG_LEVEL_NAMES], "\", \"")}\""
+        fail BadLogDirective { reason: "error parsing level filter: expected one of $names, or a number 0-5" }
+    }
+}
+
+priv fn parse_log_verbosity(text: str) -> Option<u8> {
+    let number: Option<u64> = try std.num.parse_u64(without_plus_sign(text))
+    if number is .Some(n) { return if n <= 5 { .Some(n.to_u8()) } else { .None } }
+    for i in 0..LOG_LEVEL_NAMES.len() {
+        if std.text.eq_ignore_ascii_case(text, LOG_LEVEL_NAMES[i]) { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+/// Log lines on standard output, each written whole. A line that cannot be written is dropped.
+pub layer StdoutLog(move options: LogOptions): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    @inline fn enabled(level: std.log.Level, target: str) -> bool { options.filter.allows(level, target) }
+    fn emit(
+        level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field],
+    ) {
+        if !options.filter.allows(level, target) { return }
+        std.sys.Stdio.write_out(log_line(std.sys.Clock.wall(), level, msg, fields, options.color)) ?? ()
+    }
+    fn begin_span(
+        _level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv const LOG_DIM: str = "\u{1b}[2m"
+priv const LOG_ITALIC: str = "\u{1b}[3m"
+priv const LOG_PLAIN: str = "\u{1b}[0m"
+
+/// `2026-01-02T03:04:05.678901Z  INFO message key=value`, with its newline.
+pub fn log_line(
+    at: std.time.Timestamp, level: std.log.Level, msg: str, fields: [std.log.Field], color: bool,
+) -> str {
+    let (dim, italic, plain) = if color { (LOG_DIM, LOG_ITALIC, LOG_PLAIN) } else { ("", "", "") }
+    let (name, tint) = match level {
+        .Error => ("ERROR", "\u{1b}[31m")
+        .Warn => (" WARN", "\u{1b}[33m")
+        .Info => (" INFO", "\u{1b}[32m")
+        .Debug => ("DEBUG", "\u{1b}[34m")
+        .Trace => ("TRACE", "\u{1b}[35m")
+    }
+    let out = std.text.with_capacity(msg.len() + 64)
+    out.push(dim)
+    push_log_time(mut out, at)
+    out.push("$plain ${if color { tint } else { "" }}$name$plain ")
+    push_log_text(mut out, msg)
+    for f in fields {
+        out.push(" $italic${f.key()}$plain$dim=$plain")
+        match f {
+            .Str(_, text) => out.push(text)
+            .Int(_, n) => out.push_i64(n)
+            .Uint(_, n) => out.push_u64(n)
+            .Float(_, x) => out.push_f64_shortest(x)
+            .Bool(_, b) => out.push_bool(b)
+        }
+    }
+    out.push("\n")
+    out
+}
+
+priv fn push_log_time(mut out: str, at: std.time.Timestamp) {
+    let std.time.DateTime { date, time } = std.time.at_offset(at, 0)
+    out.push_u64_pad_start(date.year.to_u64(), 4, std.text.Char(48))
+    out.push("-")
+    out.push_u64_pad_start(date.month.to_u64(), 2, std.text.Char(48))
+    out.push("-")
+    out.push_u64_pad_start(date.day.to_u64(), 2, std.text.Char(48))
+    out.push("T")
+    out.push_u64_pad_start(time.hour.to_u64(), 2, std.text.Char(48))
+    out.push(":")
+    out.push_u64_pad_start(time.minute.to_u64(), 2, std.text.Char(48))
+    out.push(":")
+    out.push_u64_pad_start(time.second.to_u64(), 2, std.text.Char(48))
+    out.push(".")
+    out.push_u64_pad_start(time.nano.to_u64() / 1_000, 6, std.text.Char(48))
+    out.push("Z")
+}
+
+/// Appends `msg` with the characters that steer a terminal spelled out. Part of a message can come
+/// from the network.
+priv fn push_log_text(mut out: str, msg: str) {
+    for c in msg.chars() {
+        if c == 0x1b || c == 0x07 || c == 0x08 || c == 0x0c || c == 0x7f {
+            out.push("\\x")
+            out.push_hex_u64(c.to_u64(), 2)
+        } else if c >= 0x80 && c <= 0x9f {
+            out.push("\\u{")
+            out.push_hex_u64(c.to_u64(), 2)
+            out.push("}")
+        } else {
+            out.push_char(c)
+        }
+    }
+}

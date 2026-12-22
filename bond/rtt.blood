@@ -1,0 +1,178 @@
+/// Round-trip estimates of one link.
+namespace bond
+
+/// Span of the recent round-trip floor, which adapts quickly when a phone changes cell.
+priv const RTT_FAST_WINDOW_MS: u64 = 3_000
+/// Span of the long-term floor. It outlasts a standing queue, so the link still remembers the round
+/// trip it had before the queue built.
+priv const RTT_SLOW_WINDOW_MS: u64 = 30_000
+/// Longest round trip that is believed. Anything above is a clock jump or a stale log entry, and
+/// would spoil the estimate for minutes.
+priv const RTT_MAX_PLAUSIBLE_MS: u64 = 10_000
+/// How old the last sample may get before a keepalive is timed.
+priv const RTT_SAMPLE_STALE_MS: u64 = 3_000
+/// The floor assumed until something has been measured.
+priv const RTT_FLOOR_UNKNOWN_MS: f64 = 200.0
+/// Weight of each sample in the mean step between samples, about one fast window's worth.
+priv const RTT_STEP_ALPHA: f64 = 0.1
+/// How many mean steps the recent floor must rise above the long-term one to count as a queue.
+priv const QUEUE_RISE_STEPS: f64 = 3.0
+/// Smallest such rise, as a share of the round-trip floor, for a link with next to no jitter.
+priv const QUEUE_RISE_MIN_FRACTION: f64 = 0.05
+
+priv const RTT_LOG: str = "srtla_core::connection::rtt"
+
+pub struct Rtt {
+    pub last_keepalive_sent_ms: u64 = 0
+    pub waiting_for_keepalive_response: bool = false
+    pub last_rtt_measurement_ms: u64 = 0
+    /// The smoothed round trip in milliseconds and its trend per sample.
+    pub kalman_rtt: Kalman
+    /// Largest recent step between samples, decaying by 1 % per sample.
+    pub rtt_jitter_ms: f64 = 0.0
+    pub prev_rtt_ms: f64 = 0.0
+    pub rtt_avg_delta: Ewma
+    /// The lower of the two floors below.
+    pub rtt_min_ms: f64 = RTT_FLOOR_UNKNOWN_MS
+    pub rtt_min_fast_ms: f64 = RTT_FLOOR_UNKNOWN_MS
+    pub rtt_min_slow_ms: f64 = RTT_FLOOR_UNKNOWN_MS
+    /// Mean absolute step between samples. A slow climb has small steps, so this measures jitter
+    /// without mistaking a growing queue for it.
+    pub rtt_masd_ms: f64 = 0.0
+    pub estimated_rtt_ms: f64 = 0.0
+    priv rtt_min_fast_window: WindowedMin
+    priv rtt_min_slow_window: WindowedMin
+}
+
+pub fn Rtt.new() -> Rtt {
+    Rtt {
+        kalman_rtt: Kalman.for_rtt()
+        rtt_avg_delta: Ewma.new(0.2)
+        rtt_min_fast_window: WindowedMin.new(RTT_FAST_WINDOW_MS)
+        rtt_min_slow_window: WindowedMin.new(RTT_SLOW_WINDOW_MS)
+    }
+}
+
+/// Whether an echoed keepalive proves that the path delivers.
+///
+/// The echo carries the time it was sent, which must not be in the future or implausibly old. An echo
+/// within the same millisecond counts here although it is no round-trip sample: a link on a very
+/// fast path would otherwise have no steady proof to rejoin on.
+pub fn keepalive_echo_proves_delivery(packet: [u8], now_ms: u64) -> bool {
+    let .Some(sent_ms) = wire.keepalive_timestamp(packet) else { return false }
+    sent_ms <= now_ms && now_ms - sent_ms <= RTT_MAX_PLAUSIBLE_MS
+}
+
+/// Folds in one round trip and returns it, or `.None` if it cannot be real.
+///
+/// Every source of round trips comes through here. A length of 0 is refused like one that is too
+/// long, because it would put the floor at zero and make the link look infinitely fast.
+pub fn Rtt.record_round_trip(mut r: Rtt, sent_ms: u64, now_ms: u64) -> Option<u64> {
+    let rtt_ms = now_ms.saturating_sub(sent_ms)
+    if rtt_ms == 0 || rtt_ms > RTT_MAX_PLAUSIBLE_MS { return .None }
+    r.update_estimate(rtt_ms, now_ms)
+    .Some(rtt_ms)
+}
+
+pub fn Rtt.update_estimate(mut r: Rtt, rtt_ms: u64, now_ms: u64) {
+    let sample = rtt_ms.to_f64()
+    let is_first = !r.kalman_rtt.initialized
+    r.kalman_rtt.update(sample)
+    r.last_rtt_measurement_ms = now_ms
+    r.rtt_min_fast_ms = r.rtt_min_fast_window.update(now_ms, sample)
+    r.rtt_min_slow_ms = r.rtt_min_slow_window.update(now_ms, sample)
+    r.rtt_min_ms = r.rtt_min_fast_ms.min(r.rtt_min_slow_ms)
+    r.estimated_rtt_ms = r.kalman_rtt.value
+    if is_first {
+        r.prev_rtt_ms = sample
+        r.rtt_masd_ms = 0.0
+        return
+    }
+    let delta = sample - r.prev_rtt_ms
+    r.prev_rtt_ms = sample
+    r.rtt_avg_delta.update(delta)
+    r.rtt_masd_ms = r.rtt_masd_ms * (1.0 - RTT_STEP_ALPHA) + delta.abs() * RTT_STEP_ALPHA
+    r.rtt_jitter_ms = r.rtt_jitter_ms * 0.99
+    if delta.abs() > r.rtt_jitter_ms { r.rtt_jitter_ms = delta.abs() }
+}
+
+pub fn Rtt.is_stable(r: Rtt) -> bool { r.rtt_avg_delta.value.abs() < 1.0 }
+
+/// How far the recent floor has risen above the long-term one. Jitter leaves both where they are.
+pub fn Rtt.rtt_gradient_ms(r: Rtt) -> f64 {
+    (r.rtt_min_fast_ms - r.rtt_min_slow_ms).max(0.0)
+}
+
+/// Whether a standing queue is forming, as opposed to jitter.
+pub fn Rtt.queue_building_suspected(r: Rtt) -> bool {
+    if !r.kalman_rtt.initialized || !is_finite(r.rtt_min_ms) { return false }
+    let trip = (QUEUE_RISE_STEPS * r.rtt_masd_ms).max(QUEUE_RISE_MIN_FRACTION * r.rtt_min_ms)
+    r.rtt_gradient_ms() > trip
+}
+
+/// The smoothed round trip, or 0 before the first sample. The filter can swing below zero after a
+/// sharp drop, so it is cut off there.
+@inline
+pub fn Rtt.smooth_rtt_ms(r: Rtt) -> f64 { r.kalman_rtt.value.max(0.0) }
+
+/// The round trip a link that wants to rejoin is judged by: the smoothed one or the recent floor,
+/// whichever is lower.
+///
+/// Some receivers acknowledge only every tenth packet of a link, so the ACK for a packet sent before
+/// an outage comes back as late as the outage was long and inflates the smoothed value for seconds.
+/// The packet that completes a batch is answered at once and keeps the floor honest, while a link
+/// that really is late has no fast samples at all.
+pub fn Rtt.rejoin_rtt_ms(r: Rtt) -> f64 {
+    let smooth = r.smooth_rtt_ms()
+    if r.kalman_rtt.initialized && r.rtt_min_fast_ms > 0.0 { smooth.min(r.rtt_min_fast_ms) } else { smooth }
+}
+
+pub fn Rtt.clear_pending_keepalive(mut r: Rtt) {
+    r.last_keepalive_sent_ms = 0
+    r.waiting_for_keepalive_response = false
+}
+
+/// Whether the next keepalive should be timed: none is being timed and the last sample is old.
+priv fn Rtt.wants_sample(r: Rtt, now_ms: u64) -> bool {
+    if r.waiting_for_keepalive_response { return false }
+    r.last_rtt_measurement_ms == 0 || now_ms.saturating_sub(r.last_rtt_measurement_ms) > RTT_SAMPLE_STALE_MS
+}
+
+/// Starts timing the keepalive sent at `now_ms` if a sample is wanted.
+pub fn Rtt.maybe_record_keepalive_sent(mut r: Rtt, now_ms: u64) {
+    if r.wants_sample(now_ms) { r.record_keepalive_sent(now_ms) }
+}
+
+pub fn Rtt.record_keepalive_sent(mut r: Rtt, now_ms: u64) {
+    r.last_keepalive_sent_ms = now_ms
+    r.waiting_for_keepalive_response = true
+}
+
+/// Takes the round trip of an echoed keepalive if one was being timed.
+pub fn Rtt.handle_keepalive_response(
+    mut r: Rtt,
+    packet: [u8],
+    label: str,
+    now_ms: u64,
+) -> Option<u64> needs { std.Log } {
+    if !r.waiting_for_keepalive_response { return .None }
+    r.waiting_for_keepalive_response = false
+    let .Some(sent_ms) = wire.keepalive_timestamp(packet) else { return .None }
+    let .Some(rtt_ms) = r.record_round_trip(sent_ms, now_ms) else { return .None }
+    if std.Log.enabled(.Debug, RTT_LOG) {
+        let value = std.text.fmt_f64_fixed_ties_even(r.kalman_rtt.value, 1)
+        let velocity = std.text.fmt_f64_fixed_ties_even(r.kalman_rtt.velocity, 2)
+        let jitter = std.text.fmt_f64_fixed_ties_even(r.rtt_jitter_ms, 1)
+        std.Log.log(
+            .Debug,
+            RTT_LOG,
+            "$label: RTT from keepalive: ${rtt_ms}ms (kalman: ${value}ms, velocity: ${velocity}ms/sample, jitter: ${jitter}ms)",
+        )
+    }
+    .Some(rtt_ms)
+}
+
+/// Whether the link is due a timed keepalive.
+pub fn Rtt.needs_measurement(r: Rtt, connected: bool, established_ms: u64, now_ms: u64) -> bool {
+    established_ms != 0 && connected && r.wants_sample(now_ms)
+}

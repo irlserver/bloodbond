@@ -1,0 +1,89 @@
+namespace bond
+
+test "sent packets count as in flight and as unproven" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000)
+        let data: [u8; 100] = [0; 100]
+        let _ = l.queue_data_packet(data, .Some(1), 1_000)
+        let _ = l.queue_data_packet(data, .None, 1_001)
+        let _ = l.queue_data_packet(data, .Some(2), 1_002)
+        assert l.in_flight_packets == 0 && l.get_score() == 5_000 && l.has_batch_work() && l.needs_flush_timer()
+        let sent = l.take_batch(1_010)
+        assert sent.len() == 3 && l.in_flight_packets == 2 && !l.has_batch_work() && !l.needs_flush_timer()
+        assert l.unproven_sends == 2 && l.first_unproven_send_ms == 1_000
+        assert l.logged_send(2) == Option.Some(.Some(1_002))
+        l.recycle_batch(move sent)
+        l.note_delivery_proof(1_020)
+        assert l.unproven_sends == 0 && l.first_unproven_send_ms == 0
+    }
+}
+
+test "only SRT data counts as queued data" {
+    let l = test_link(1_000)
+    let data: [u8; 1316] = [0; 1316]
+    let _ = l.queue_data_packet(data, .Some(1), 1_000)
+    let _ = l.queue_data_packet(data[..64], .None, 1_000)
+    let _ = l.queue_probe_packet(data, 3, 1_000)
+    assert l.data_packets_queued_total == 2 && l.bitrate.bytes_sent_total == 2_696
+}
+
+test "a pending loss keeps the flush timer running" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000)
+        l.register_packet(1, 1_000)
+        assert !l.needs_flush_timer() && l.handle_nak(1, false, 1_010) && l.needs_flush_timer()
+    }
+}
+
+test "a probe outlives the cumulative ACK and is timed by its own" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000)
+        let data: [u8; 100] = [0; 100]
+        l.window = 5_000
+        let _ = l.queue_probe_packet(data, 30, 1_000)
+        assert l.take_batch(1_000).len() == 1
+        assert l.in_flight_packets == 0 && l.unproven_sends == 0
+        l.handle_srt_ack(30, 1_040, false)
+        assert l.handle_srtla_ack_specific(30, false, 2_000)
+        assert l.last_ack_or_rtt_sample_ms == 2_000 && l.get_smooth_rtt_ms() == 1_000.0 && l.window == 5_000
+    }
+}
+
+test "a sequence probed twice proves delivery and times nothing" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000)
+        let data: [u8; 64] = [0; 64]
+        let _ = l.queue_probe_packet(data, 42, 1_000)
+        let _ = l.queue_probe_packet(data, 42, 1_500)
+        assert l.probe_log.get_cloned(42) == Option.Some(Probe { sent_ms: 1_500, ambiguous: true })
+        assert l.handle_srtla_ack_specific(42, false, 1_510)
+        assert l.last_ack_or_rtt_sample_ms == 1_510 && l.rtt.estimated_rtt_ms == 0.0
+    }
+}
+
+test "unanswered probes expire by age, or all at once when none is old" {
+    let l = test_link(1_000)
+    for seq in 0..128u32 { let _ = l.queue_probe_packet(b"x", seq, 1_000 + seq.to_u64()) }
+    assert l.probe_log.len() == 128
+    let _ = l.queue_probe_packet(b"x", 500, 11_010)
+    assert l.probe_log.len() == 119 && !l.probe_log.contains(9) && l.probe_log.contains(10)
+
+    let busy = test_link(1_000)
+    for seq in 0..129u32 { let _ = busy.queue_probe_packet(b"x", seq, 1_000) }
+    assert busy.probe_log.len() == 1
+}
+
+test "a held-out link gets every hundredth packet, marked as a resend" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000)
+        let data = b"\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        for _ in 0..100u64 { assert l.maybe_queue_probe_packet(data, 7, 1_000) is .None }
+        l.quality_excluded = true
+        for _ in 0..99u64 { assert l.maybe_queue_probe_packet(data, 7, 1_000) is .None }
+        assert l.maybe_queue_probe_packet(data, 7, 1_000) == Option.Some(false)
+        let sent = l.take_batch(1_000)
+        assert sent.len() == 1 && wire.is_retransmit(sent.packet(0)) && sent.sequence(0) is .None
+        l.connected = false
+        for _ in 0..100u64 { assert l.maybe_queue_probe_packet(data, 7, 1_000) is .None }
+    }
+}

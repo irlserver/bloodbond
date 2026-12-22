@@ -1,0 +1,64 @@
+namespace bond
+
+fn dedup_packet(kind: u16, timestamp: u32, body: u32) -> Vec<u8> {
+    let packet: Vec<u8> = []
+    packet.push_u16_be(kind)
+    packet.push_bytes([0u8; 6])
+    packet.push_u32_be(timestamp)
+    packet.push_u32_be(0)
+    packet.push_u32_be(body)
+    packet
+}
+
+test "copies of an ACK are dropped for a second" {
+    let d = ClientDedup.new()
+    let ack = dedup_packet(wire.SRT_ACK, 1, 7)
+    assert d.should_forward_ack(ack, 1_000)
+    assert !d.should_forward_ack(ack, 1_000)
+    assert !d.should_forward_ack(ack, 1_999)
+    assert d.should_forward_ack(ack, 2_000)
+}
+
+test "a new timestamp or body makes a new packet" {
+    let d = ClientDedup.new()
+    assert d.should_forward_ack(dedup_packet(wire.SRT_ACK, 1, 7), 1_000)
+    assert d.should_forward_ack(dedup_packet(wire.SRT_ACK, 1, 8), 1_000)
+    assert d.should_forward_ack(dedup_packet(wire.SRT_ACK, 2, 7), 1_000)
+}
+
+test "a repeated NAK passes again after 50 ms and its own copies do not" {
+    let d = ClientDedup.new()
+    let nak = dedup_packet(wire.SRT_NAK, 1, 500)
+    assert d.should_forward_nak(nak, 1_000)
+    assert !d.should_forward_nak(nak, 1_049)
+    assert d.should_forward_nak(nak, 1_050)
+    assert !d.should_forward_nak(nak, 1_051)
+    assert d.should_forward_nak(nak, 1_150)
+    assert d.should_forward_nak(nak, 1_250)
+}
+
+test "a burst of ACKs does not push out a NAK" {
+    let d = ClientDedup.new()
+    let nak = dedup_packet(wire.SRT_NAK, 1, 500)
+    assert d.should_forward_nak(nak, 1_000)
+    for n in 0..=512u32 { d.should_forward_ack(dedup_packet(wire.SRT_ACK, n, n), 1_000) }
+    assert !d.should_forward_nak(nak, 1_010)
+}
+
+test "the oldest ACK is forgotten first" {
+    let d = ClientDedup.new()
+    for n in 0..512u32 { assert d.should_forward_ack(dedup_packet(wire.SRT_ACK, n, n), 1_000) }
+    assert !d.should_forward_ack(dedup_packet(wire.SRT_ACK, 0, 0), 1_000)
+    assert d.should_forward_ack(dedup_packet(wire.SRT_ACK, 512, 512), 1_000)
+    assert d.should_forward_ack(dedup_packet(wire.SRT_ACK, 0, 0), 1_000)
+    assert !d.should_forward_ack(dedup_packet(wire.SRT_ACK, 2, 2), 1_000)
+}
+
+test "evicting a stale record keeps the packet's newer one" {
+    let d = ClientDedup.new()
+    let nak = dedup_packet(wire.SRT_NAK, 1, 500)
+    assert d.should_forward_nak(nak, 1_000)
+    assert d.should_forward_nak(nak, 1_050)
+    for n in 0..63u32 { assert d.should_forward_nak(dedup_packet(wire.SRT_NAK, 2, n), 1_060) }
+    assert !d.should_forward_nak(nak, 1_070)
+}

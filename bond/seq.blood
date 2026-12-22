@@ -1,0 +1,48 @@
+/// Arithmetic on SRT sequence numbers, which are 31 bits wide and wrap.
+///
+/// A stream starts at a random sequence, so it can wrap at any moment. Two sequences are ordered by
+/// the shorter way round between them, which is unambiguous up to 2^30 apart.
+namespace bond
+
+priv const SEQ_SPACE: u32 = 0x8000_0000
+priv const SEQ_HALF: u32 = 0x4000_0000
+priv const SEQ_MASK: u32 = 0x7fff_ffff
+
+/// No cumulative ACK has been seen. It lies outside the sequence space, so test for it before
+/// comparing.
+pub const NO_ACK_YET: i32 = -2_147_483_648
+
+/// `seq` cut to the 31 bits a sequence number uses.
+@inline
+pub fn seq_normalize(seq: i32) -> i32 {
+    (seq.cast_unsigned() & SEQ_MASK).cast_signed()
+}
+
+/// How far `a` is ahead of `b`, from -2^30 up to but not including 2^30.
+@inline
+pub fn seq_diff(a: i32, b: i32) -> i32 {
+    let distance = a.cast_unsigned().wrapping_sub(b.cast_unsigned()) & SEQ_MASK
+    if distance >= SEQ_HALF { distance.wrapping_sub(SEQ_SPACE).cast_signed() } else { distance.cast_signed() }
+}
+
+/// Whether `a` comes after `b`.
+@inline
+pub fn seq_after(a: i32, b: i32) -> bool {
+    seq_diff(a, b) > 0
+}
+
+@inline
+pub fn seq_next(seq: i32) -> i32 {
+    (seq.cast_unsigned().wrapping_add(1) & SEQ_MASK).cast_signed()
+}
+
+@inline
+pub fn seq_prev(seq: i32) -> i32 {
+    (seq.cast_unsigned().wrapping_sub(1) & SEQ_MASK).cast_signed()
+}
+
+/// The last sequence an SRT ACK covers. Its field names the first packet the receiver still misses.
+@inline
+pub fn srt_ack_last_acked(field: u32) -> i32 {
+    seq_prev(seq_normalize(field.cast_signed()))
+}

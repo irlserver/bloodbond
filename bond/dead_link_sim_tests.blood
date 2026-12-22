@@ -1,0 +1,370 @@
+/// A small model of the network and the receiver, for paths that die while their link stays registered.
+///
+/// The failure only shows in the interplay. NAKs and cumulative SRT ACKs that come back over the
+/// healthy link keep draining the dead link's packet log, so it never builds a backlog. The sender is
+/// therefore the real code on a simulated clock: choice of link, batches, probes, dispatch of ACKs and
+/// NAKs, and the once-a-second upkeep.
+///
+/// The model follows `srtla_rec` and a live SRT receiver:
+/// - every tenth packet a link delivers draws an SRTLA ACK on that link, and keepalives are echoed on
+///   the link they came in on;
+/// - an SRT ACK goes out every 10 ms on every link the receiver still has registered;
+/// - a NAK goes out on the link that delivered last, when a gap appears and every 50 ms after that;
+/// - a packet that is still missing after the latency of 2 s is dropped.
+///
+/// What is random comes from a fixed seed, so every run is the same.
+namespace bond
+
+const SIM_LATENCY_MS: u64 = 2_000
+const SIM_CONN_TIMEOUT_MS: u64 = 15_000
+/// The receiver forgets a link after 10 s of silence and looks every 3 s.
+const SIM_RECEIVER_TIMEOUT_MS: u64 = 11_000
+const SIM_NAK_PERIOD_MS: u64 = 50
+/// A link with limited capacity drops what would wait longer than this.
+const SIM_QUEUE_LIMIT_MS: f64 = 300.0
+/// The run starts a second after the links were made.
+const SIM_START_MS: u64 = 1_001_000
+/// Longer than any delay in the model, so that a slot never holds two different times.
+const SIM_SLOTS: u64 = 1_024
+
+@derive(Copy, Eq, Show)
+enum SimPath {
+    /// Delivers both ways and loses this many packets in a thousand each way.
+    Alive { loss: u32 }
+    /// Nothing reaches the receiver, but what it sends arrives until it times the link out.
+    DeadInbound
+    /// Nothing gets through either way.
+    Blackhole
+}
+
+/// Changes a path at a time counted from the start of the run.
+@derive(Copy)
+struct SimStep { at_ms: u64, link: u64, path: SimPath }
+
+enum SimEvent {
+    Arrive { link: u64, seq: u32 }
+    KeepaliveArrive { link: u64, packet: Vec<u8> }
+    KeepaliveEcho { link: u64, packet: Vec<u8> }
+    SrtlaAck { link: u64, seqs: Vec<u32> }
+    SrtAck { link: u64, field: u32 }
+    Nak { link: u64, seq: u32 }
+}
+
+/// A stretch of the run, its end not included.
+@derive(Copy, Eq, Show)
+struct SimSpan { from_ms: u64, to_ms: u64 }
+
+fn SimSpan.contains(s: SimSpan, ms: u64) -> bool { ms >= s.from_ms && ms < s.to_ms }
+
+const SIM_NEVER: SimSpan = SimSpan { from_ms: 0, to_ms: 0 }
+
+/// What happened to the watched link. Times count from the cut or from the recovery.
+@derive(Show)
+struct SimOutcome {
+    gated_after_ms: Option<u64> = .None
+    readmitted_after_ms: Option<u64> = .None
+    /// The last packet put on the link while it was cut. Probes do not count here or below.
+    last_payload_ms: Option<u64> = .None
+    /// New packets put on the cut link.
+    fresh_while_cut: u64 = 0
+    payload_after_5s: u64 = 0
+    /// Packets put on the cut link after it was first held out.
+    payload_after_gate: u64 = 0
+}
+
+struct DeadLinkSim {
+    links: Vec<Link>
+    settings: Settings
+    rtt_ms: [u64; 2]
+    path: [SimPath; 2] = [SimPath.Alive { loss: 0 }; 2]
+    /// Packets a second each link can carry. 0 is no limit.
+    capacity: [u64; 2] = [0; 2]
+    free_at_ms: [f64; 2] = [0.0; 2]
+    rng: u64
+    /// The most an echo and an ACK of the receiver may be late.
+    echo_jitter_ms: u64 = 0
+    ack_jitter_ms: u64 = 0
+    /// When SRTLA ACKs on a link get lost, and when everything the receiver sends on it does.
+    ack_gap: [SimSpan; 2] = [SIM_NEVER; 2]
+    return_gap: [SimSpan; 2] = [SIM_NEVER; 2]
+    events: Vec<Vec<SimEvent>>
+
+    tracker: SequenceTracker
+    last_choice: Option<u64> = .None
+
+    /// When each sequence was first sent.
+    first_sent: Vec<u64> = []
+    /// Sequences the receiver waits for, with the time it last asked for them.
+    missing: std.BTreeMap<u32, u64>
+    received_upto: u32 = 0
+    /// One past the highest sequence that arrived.
+    seen_upto: u32 = 0
+    ack_batch: [Vec<u32>; 2] = [[], []]
+    last_arrival: [u64; 2] = [0; 2]
+    last_active: u64 = 0
+    receiver_drops: u64 = 0
+
+    watch: u64 = 0
+    /// Since when the watched link is cut.
+    cut_ms: Option<u64> = .None
+    outcome: SimOutcome = SimOutcome {}
+    payload_sent: [u64; 2] = [0; 2]
+    held_out_ms: [u64; 2] = [0; 2]
+    max_backoff: [u32; 2] = [1; 2]
+    /// The longest each link went without proof after the first 5 s.
+    max_proof_age_ms: [u64; 2] = [0; 2]
+    /// When each link was held out. The end is `u64.MAX` while it lasts.
+    held_spans: [Vec<SimSpan>; 2] = [[], []]
+}
+
+fn DeadLinkSim.new(rtt_ms: [u64; 2], seed: u64) -> DeadLinkSim {
+    DeadLinkSim {
+        links: test_links(2, SIM_START_MS - 1_000)
+        settings: Settings {
+            conn_timeout_ms: SIM_CONN_TIMEOUT_MS, negotiated_latency_ms: SIM_LATENCY_MS.to_u32(),
+        }
+        rtt_ms
+        rng: seed
+        events: [[] for _ in 0..SIM_SLOTS]
+        tracker: SequenceTracker.new()
+        missing: std.BTreeMap.new()
+    }
+}
+
+/// A simulation in which echoes are up to 20 ms late and ACKs up to 10 ms.
+fn DeadLinkSim.jittered(rtt_ms: [u64; 2], seed: u64) -> DeadLinkSim {
+    let s = DeadLinkSim.new(rtt_ms, seed)
+    s.echo_jitter_ms = 20
+    s.ack_jitter_ms = 10
+    s
+}
+
+fn DeadLinkSim.permille(mut s: DeadLinkSim) -> u32 {
+    s.rng = s.rng ^ s.rng << 13
+    s.rng = s.rng ^ s.rng >> 7
+    s.rng = s.rng ^ s.rng << 17
+    (s.rng % 1_000).to_u32()
+}
+
+fn DeadLinkSim.jitter(mut s: DeadLinkSim, max_ms: u64) -> u64 {
+    if max_ms == 0 { 0 } else { s.permille().to_u64() % (max_ms + 1) }
+}
+
+fn DeadLinkSim.schedule(mut s: DeadLinkSim, at_ms: u64, move e: SimEvent) { s.events[at_ms % SIM_SLOTS].push(move e) }
+
+/// When an ACK the receiver sends on `link` now gets back.
+fn DeadLinkSim.ack_arrival(mut s: DeadLinkSim, link: u64, now: u64) -> u64 {
+    now + s.rtt_ms[link] / 2 + s.jitter(s.ack_jitter_ms)
+}
+
+/// Whether one packet from the receiver gets back on `link`.
+fn DeadLinkSim.returns(mut s: DeadLinkSim, link: u64, now: u64) -> bool {
+    if s.return_gap[link].contains(now - SIM_START_MS) { return false }
+    match s.path[link] {
+        .Alive { loss } => s.permille() >= loss
+        .DeadInbound => now - s.last_arrival[link] < SIM_RECEIVER_TIMEOUT_MS
+        .Blackhole => false
+    }
+}
+
+/// When a packet sent on `link` now reaches the receiver, or `.None` if it never does.
+fn DeadLinkSim.forward_arrival(mut s: DeadLinkSim, link: u64, now: u64) -> Option<u64> {
+    let leave_ms = now.to_f64()
+    if s.capacity[link] > 0 {
+        leave_ms = s.free_at_ms[link].max(now.to_f64())
+        if leave_ms - now.to_f64() > SIM_QUEUE_LIMIT_MS { return .None }
+        s.free_at_ms[link] = leave_ms + 1_000.0 / s.capacity[link].to_f64()
+    }
+    let .Alive { loss } = s.path[link] else { return .None }
+    if s.permille() < loss { return .None }
+    .Some(leave_ms.ceil().to_u64() + s.rtt_ms[link] / 2)
+}
+
+/// Puts the link's batch on the wire.
+fn DeadLinkSim.flush(mut s: DeadLinkSim, link: u64, now: u64) needs { std.Log } {
+    let batch = s.links[link].take_batch(now)
+    for i in 0..batch.len() {
+        let .Some(seq) = wire.data_sequence(batch.packet(i)) else { continue }
+        if s.forward_arrival(link, now) is .Some(at) { s.schedule(at, .Arrive { link, seq }) }
+    }
+    s.links[link].recycle_batch(move batch)
+}
+
+/// Routes one packet the way the sender does, with copies as probes for the links held out.
+fn DeadLinkSim.send_payload(mut s: DeadLinkSim, seq: u32, resend: bool, now: u64) needs { std.Log } {
+    let chosen = choose_link(mut s.links, s.last_choice, now, s.settings, resend)
+    s.last_choice = chosen
+    // The other link is always up, so there is always one to choose.
+    assert chosen is .Some(_)
+    let link = chosen ?? 0
+    s.tracker.insert(seq, s.links[link].conn_id, now)
+    s.payload_sent[link] = s.payload_sent[link] + 1
+    if link == s.watch && s.cut_ms is .Some(cut) {
+        if !resend { s.outcome.fresh_while_cut += 1 }
+        s.outcome.last_payload_ms = .Some(now - cut)
+        if now - cut > 5_000 { s.outcome.payload_after_5s += 1 }
+        if s.outcome.gated_after_ms is .Some(_) { s.outcome.payload_after_gate += 1 }
+    }
+    let packet = numbered_packet(seq)
+    if resend { wire.mark_retransmit(mut packet) }
+    if s.links[link].queue_data_packet(packet, .Some(seq), now) { s.flush(link, now) }
+    let other = 1 - link
+    if s.links[other].maybe_queue_probe_packet(packet, seq, now) == .Some(true) { s.flush(other, now) }
+}
+
+/// Every millisecond: drops what is too late, and sends the periodic ACKs and NAKs.
+fn DeadLinkSim.receiver_tick(mut s: DeadLinkSim, now: u64) {
+    let ms = now - SIM_START_MS
+    while s.missing.first_key_value_cloned() is .Some(oldest) && s.first_sent[oldest.0.to_u64()] + SIM_LATENCY_MS <= now {
+        s.missing.pop_first()
+        s.receiver_drops += 1
+    }
+    while s.received_upto < s.seen_upto && !s.missing.contains(s.received_upto) { s.received_upto += 1 }
+    if ms % 10 == 0 && s.received_upto > 0 {
+        for link in 0..2u64 {
+            if s.returns(link, now) {
+                // The field names the first sequence still owed.
+                s.schedule(s.ack_arrival(link, now), .SrtAck { link, field: s.received_upto })
+            }
+        }
+    }
+    if ms % SIM_NAK_PERIOD_MS != 0 || s.missing.is_empty() { return }
+    for entry in s.missing.entries_cloned() {
+        if now - entry.1 >= SIM_NAK_PERIOD_MS { s.report_missing(s.last_active, entry.0, now) }
+    }
+}
+
+fn DeadLinkSim.report_missing(mut s: DeadLinkSim, link: u64, seq: u32, now: u64) {
+    s.missing.insert(seq, now)
+    if s.returns(link, now) { s.schedule(s.ack_arrival(link, now), .Nak { link, seq }) }
+}
+
+fn DeadLinkSim.arrive(mut s: DeadLinkSim, link: u64, seq: u32, now: u64) {
+    s.last_arrival[link] = now
+    s.last_active = link
+    s.ack_batch[link].push(seq)
+    if s.ack_batch[link].len() == RECEIVER_ACK_INTERVAL_PACKETS.to_u64() {
+        let seqs = std.mem.take(mut s.ack_batch[link])
+        if s.returns(link, now) && !s.ack_gap[link].contains(now - SIM_START_MS) {
+            s.schedule(s.ack_arrival(link, now), .SrtlaAck { link, seqs: move seqs })
+        }
+    }
+    if seq < s.seen_upto {
+        let _ = s.missing.remove(seq)
+        return
+    }
+    for hole in s.seen_upto..seq { s.report_missing(link, hole, now) }
+    s.seen_upto = seq + 1
+}
+
+fn DeadLinkSim.feed_back(mut s: DeadLinkSim, link: u64, incoming: Incoming, now: u64) needs { std.Log } {
+    s.links[link].last_received = .Some(now)
+    apply_link_feedback(mut s.links, link, s.tracker, s.settings.mode.is_classic(), incoming, now)
+}
+
+fn DeadLinkSim.deliver(mut s: DeadLinkSim, move e: SimEvent, now: u64) needs { std.Log } {
+    match move e {
+        .Arrive { link, seq } => s.arrive(link, seq, now)
+        .KeepaliveArrive { link, packet } => {
+            s.last_arrival[link] = now
+            if s.returns(link, now) {
+                let at = now + s.rtt_ms[link] / 2 + s.jitter(s.echo_jitter_ms)
+                s.schedule(at, .KeepaliveEcho { link, packet: move packet })
+            }
+        }
+        .KeepaliveEcho { link, packet } => {
+            s.links[link].last_received = .Some(now)
+            s.links[link].handle_keepalive_echo(packet, now)
+        }
+        .SrtlaAck { link, seqs } => s.feed_back(link, Incoming { srtla_ack_numbers: move seqs }, now)
+        .SrtAck { link, field } => s.feed_back(link, Incoming { ack_numbers: [field] }, now)
+        .Nak { link, seq } => {
+            s.feed_back(link, Incoming { nak_numbers: [seq] }, now)
+            // SRT sends a packet again once for every report.
+            if s.missing.contains(seq) { s.send_payload(seq, true, now) }
+        }
+    }
+}
+
+/// The part of the once-a-second upkeep that touches the links.
+fn DeadLinkSim.upkeep(mut s: DeadLinkSim, now: u64) needs { std.Log } {
+    for link in 0..2u64 {
+        let keepalives: Vec<Vec<u8>> = []
+        if s.links[link].needs_keepalive(now) { keepalives.push(s.links[link].keepalive_packet(now)) }
+        if s.links[link].needs_rtt_measurement(now) { keepalives.push(s.links[link].keepalive_packet(now)) }
+        for packet in move keepalives {
+            let .Some(at) = s.forward_arrival(link, now) else { continue }
+            s.schedule(at, .KeepaliveArrive { link, packet: move packet })
+        }
+        if !s.settings.mode.is_classic() { s.links[link].perform_window_recovery(now) }
+        s.links[link].bitrate.calculate(now)
+        s.links[link].update_phase(now)
+    }
+}
+
+fn DeadLinkSim.record(mut s: DeadLinkSim, link: u64, now: u64) {
+    let ms = now - SIM_START_MS
+    let l = s.links[link]
+    let spans = s.held_spans[link].len()
+    let was_held = spans > 0 && s.held_spans[link][spans - 1].to_ms == u64.MAX
+    if l.stall_gated {
+        s.held_out_ms[link] = s.held_out_ms[link] + 1
+        if !was_held { s.held_spans[link].push(SimSpan { from_ms: ms, to_ms: u64.MAX }) }
+    } else if was_held {
+        s.held_spans[link][spans - 1].to_ms = ms
+    }
+    s.max_backoff[link] = std.num.max(s.max_backoff[link], l.stall_rejoin_backoff)
+    if ms > 5_000 && l.last_ack_or_rtt_sample_ms != 0 {
+        s.max_proof_age_ms[link] = std.num.max(s.max_proof_age_ms[link], now - l.last_ack_or_rtt_sample_ms)
+    }
+}
+
+/// Runs for `duration_ms` at `rate` packets a second. The outcome is about the link `watch`.
+fn DeadLinkSim.run(mut s: DeadLinkSim, rate: u64, duration_ms: u64, steps: [SimStep], watch: u64) -> SimOutcome
+    needs { std.Log }
+{
+    s.watch = watch
+    for l in mut s.links { l.last_received = .Some(SIM_START_MS) }
+    let healed_ms: Option<u64> = .None
+    let owed: u64 = 0
+    for ms in 0..duration_ms {
+        let now = SIM_START_MS + ms
+        for step in steps {
+            if step.at_ms != ms { continue }
+            s.path[step.link] = step.path
+            if step.link != watch { continue }
+            if !(step.path is .Alive { .. }) {
+                s.cut_ms = .Some(now)
+            } else if s.cut_ms is .Some(_) {
+                s.cut_ms = .None
+                healed_ms = .Some(now)
+            }
+        }
+        for e in move std.mem.take(mut s.events[now % SIM_SLOTS]) { s.deliver(move e, now) }
+        if ms % 1_000 == 500 { s.upkeep(now) }
+        owed += rate
+        while owed >= 1_000 {
+            owed -= 1_000
+            s.first_sent.push(now)
+            s.send_payload((s.first_sent.len() - 1).to_u32(), false, now)
+        }
+        for link in 0..2u64 { if s.links[link].needs_batch_flush(now) { s.flush(link, now) } }
+        s.receiver_tick(now)
+        for link in 0..2u64 { s.record(link, now) }
+        let held = s.links[watch].stall_gated
+        if s.cut_ms is .Some(cut) && held && s.outcome.gated_after_ms is .None {
+            s.outcome.gated_after_ms = .Some(now - cut)
+        }
+        if healed_ms is .Some(healed) && !held && s.outcome.readmitted_after_ms is .None {
+            s.outcome.readmitted_after_ms = .Some(now - healed)
+        }
+    }
+    s.outcome.clone()
+}
+
+/// The part of the payload that went out on `link`.
+fn DeadLinkSim.share(s: DeadLinkSim, link: u64) -> f64 {
+    s.payload_sent[link].to_f64() / (s.payload_sent[0] + s.payload_sent[1]).to_f64()
+}
+
+fn DeadLinkSim.never_held_out(s: DeadLinkSim) -> bool { s.held_out_ms == [0, 0] }

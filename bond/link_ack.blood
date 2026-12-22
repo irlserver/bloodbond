@@ -1,0 +1,200 @@
+/// What a link does with acknowledgements and loss reports.
+///
+/// Three kinds of feedback arrive. An SRT ACK is cumulative and covers the whole stream, whatever link
+/// carried it. An SRT NAK names lost sequences. An SRTLA ACK comes back on the link that delivered the
+/// packets it lists, so only it says something about one link.
+namespace bond
+
+/// Widest acknowledged range that is walked sequence by sequence. A wider one sweeps the packet log
+/// instead, whose size is bounded by what is in flight, so a bogus ACK far ahead stays cheap.
+priv const ACK_WALK_LIMIT: i32 = 64
+
+/// How long a loss report may wait for evidence before it is charged. It covers a link that goes
+/// quiet before its next SRTLA ACK.
+pub const PENDING_NAK_TIMEOUT_MS: u64 = 1_000
+
+priv fn Link.recount_in_flight(mut l: Link) { l.in_flight_packets = l.packet_log.len().to_i32() }
+
+/// Logs a packet as in flight.
+///
+/// If the link already carries the sequence this is a resend, and its ACK cannot say which copy
+/// arrived. Timing it against the resend would read as a round trip near zero, so the entry stops
+/// being timed.
+@inline
+pub fn Link.register_packet(mut l: Link, seq: i32, sent_ms: u64) {
+    let sent: Option<u64> = if l.packet_log.contains(seq) { .None } else { .Some(sent_ms) }
+    l.packet_log.insert(seq, sent)
+    l.recount_in_flight()
+}
+
+/// Settles everything up to and including `ack`, the last sequence received. Convert the field of the
+/// packet with `srt_ack_last_acked` first.
+///
+/// `owns_acked_seq` says that this link carried `ack` and that this copy of the ACK arrived on it. Only
+/// then is it a round trip of this link. Every link gets the ACK, and a link that merely probed the
+/// sequence would otherwise record the round trip of the healthy link that delivered it.
+pub fn Link.handle_srt_ack(mut l: Link, ack: i32, now_ms: u64, owns_acked_seq: bool) {
+    // A corrupt field may have its top bit set, which must not pass for a sequence far away.
+    let acked = seq_normalize(ack)
+    let highest = l.highest_acked_seq
+    let is_first = highest == NO_ACK_YET
+    if !is_first && !seq_after(acked, highest) { return }
+
+    let sent = l.logged_send(acked)
+    l.highest_acked_seq = acked
+    if !is_first && seq_diff(acked, highest) <= ACK_WALK_LIMIT {
+        let seq = highest
+        while seq != acked {
+            seq = seq_next(seq)
+            let _ = l.packet_log.remove(seq)
+        }
+    } else {
+        l.packet_log.retain { seq, _ => seq_after(seq, acked) }
+    }
+    l.recount_in_flight()
+    if owns_acked_seq && sent is .Some(.Some(sent_ms)) { let _ = l.rtt.record_round_trip(sent_ms, now_ms) }
+}
+
+/// Handles a loss report for `seq` and returns whether this link held it. Either way the packet is no
+/// longer in flight.
+///
+/// Classic mode charges every report at once, as the original C sender does. Enhanced mode ignores
+/// one for a resend, because a receiver repeats its report until the resend arrives. It sets one for
+/// a first send aside: the receiver reports a gap as soon as a later sequence arrives on any link, so
+/// links that overtake each other by a fraction of a millisecond look like loss.
+pub fn Link.handle_nak(mut l: Link, seq: i32, classic: bool, now_ms: u64) -> bool needs { std.Log } {
+    let .Some(sent) = l.packet_log.remove(seq) else { return false }
+    l.recount_in_flight()
+    if classic {
+        l.congestion.handle_nak(mut l.window, seq, l.label, now_ms)
+    } else if sent is .Some(sent_ms) && !l.pending_naks.contains(seq) {
+        l.pending_naks.insert(seq, PendingNak { sent_ms, nak_ms: now_ms })
+    }
+    true
+}
+
+/// Charges the pending loss reports `is_lost` picks, in sequence order and at the time each arrived,
+/// so that bursts keep their real spacing.
+priv fn Link.charge_pending_naks(mut l: Link, is_lost: (i32, PendingNak) -> bool) needs { std.Log } {
+    let seqs = l.pending_naks.keys_view()
+    let naks = l.pending_naks.values_view()
+    let lost = [(seqs[i], naks[i].nak_ms) for i in 0..seqs.len() if is_lost(seqs[i], naks[i])]
+    if lost.is_empty() { return }
+    let anchor = lost[0].0
+    lost.sort_by { a, b => seq_diff(a.0, anchor).cmp(seq_diff(b.0, anchor)) }
+    for entry in lost {
+        let _ = l.pending_naks.remove(entry.0)
+        l.congestion.handle_nak(mut l.window, entry.0, l.label, entry.1)
+    }
+}
+
+/// Charges every loss report that no ACK has settled in time.
+pub fn Link.expire_pending_naks(mut l: Link, now_ms: u64) needs { std.Log } {
+    if l.pending_naks.is_empty() { return }
+    l.charge_pending_naks { _, nak => now_ms.saturating_sub(nak.nak_ms) >= PENDING_NAK_TIMEOUT_MS }
+}
+
+/// What the link has logged for `seq`: a send time, `.Some(.None)` for a resend, or `.None` when it does
+/// not hold the sequence.
+pub fn Link.logged_send(l: Link, seq: i32) -> Option<Option<u64>> { l.packet_log.get_cloned(seq) }
+
+/// Handles one sequence of an SRTLA ACK that arrived on this link, and returns whether the link was
+/// waiting for it.
+pub fn Link.handle_srtla_ack_specific(
+    mut l: Link,
+    seq: i32,
+    classic: bool,
+    now_ms: u64,
+) -> bool needs { std.Log } {
+    // A probe proves delivery and times the path. It must not grow the window, or a link that is held
+    // out would grow the very window that lets it seize the stream when it returns.
+    if l.probe_log.remove(seq) is .Some(probe) {
+        l.note_delivery_proof(now_ms)
+        if !probe.ambiguous { let _ = l.rtt.record_round_trip(probe.sent_ms, now_ms) }
+        return true
+    }
+    // The packet reported lost has arrived, so it was only overtaken. If it has been sent again in
+    // the meantime the ACK may answer either copy. The window does not grow for it.
+    if l.pending_naks.remove(seq) is .Some(nak) {
+        l.note_delivery_proof(now_ms)
+        if l.packet_log.remove(seq) is .Some(_) {
+            l.recount_in_flight()
+        } else {
+            let _ = l.rtt.record_round_trip(nak.sent_ms, now_ms)
+        }
+        return true
+    }
+    let .Some(sent) = l.packet_log.remove(seq) else { return false }
+    l.recount_in_flight()
+    l.note_delivery_proof(now_ms)
+    if sent is .Some(sent_ms) { let _ = l.rtt.record_round_trip(sent_ms, now_ms) }
+    if classic {
+        grow_window_classic(mut l.window, l.in_flight_packets, seq, l.label)
+    } else {
+        l.congestion.grow_window(mut l.window, l.in_flight_packets, l.label, now_ms)
+    }
+    // One link delivers in order. A packet reported lost that was sent before this one and has not
+    // arrived by now really is lost.
+    if !l.pending_naks.is_empty() { l.charge_pending_naks { lost_seq, _ => seq_after(seq, lost_seq) } }
+    true
+}
+
+/// Handles one sequence of an SRTLA ACK that arrived on another link, and returns whether this link
+/// held it.
+///
+/// It proves that the other link delivers and nothing about this one, so only the count in flight
+/// moves. A probe with the same sequence stays, because its own ACK has still to arrive here.
+@inline
+pub fn Link.handle_srtla_ack_foreign(mut l: Link, seq: i32) -> bool {
+    if l.packet_log.remove(seq) is .None { return false }
+    l.recount_in_flight()
+    true
+}
+
+/// Grows the window by one step for any SRTLA ACK in the bond, if the link has heard from the
+/// receiver.
+pub fn Link.handle_srtla_ack_global(mut l: Link) {
+    if l.connected && l.last_received is .Some(_) {
+        l.window = std.num.min(l.window.saturating_add(1), WINDOW_LIMIT)
+    }
+}
+
+/// Forgets the sequences of an SRT session that has ended while the bond stays up.
+///
+/// A new session starts at a random sequence. It can lie behind the last ACK of the old one, which
+/// would make every new ACK look old, and it can collide with old log entries. The window, the round
+/// trip and the phase describe the link and stay.
+pub fn Link.reset_srt_session(mut l: Link) {
+    l.highest_acked_seq = NO_ACK_YET
+    l.packet_log.clear()
+    l.probe_log.clear()
+    l.pending_naks.clear()
+    l.in_flight_packets = 0
+}
+
+/// Records proof that the path delivers: an ACK for something this link sent, any SRTLA ACK that
+/// arrived on it, or a keepalive echo. Nothing else resets the count of unproven sends.
+@inline
+pub fn Link.note_delivery_proof(mut l: Link, now_ms: u64) {
+    l.last_ack_or_rtt_sample_ms = now_ms
+    l.unproven_sends = 0
+    l.first_unproven_send_ms = 0
+}
+
+/// Counts the `entries` of one SRTLA ACK that arrived on this link.
+///
+/// The receiver sends one only after packets arrived on the link, so it is proof of delivery even when
+/// none of its sequences are in the log any more. That is normal for a link with a slow return path,
+/// because the SRT ACK over a faster link gets here first. Ignored before registration.
+@inline
+pub fn Link.note_srtla_ack_arrival(mut l: Link, entries: u64, now_ms: u64) {
+    if !l.connected || entries == 0 { return }
+    l.srtla_ack_entries_total = l.srtla_ack_entries_total.saturating_add(entries)
+    l.last_srtla_ack_ms = now_ms
+    l.note_delivery_proof(now_ms)
+}
+
+/// Milliseconds since an SRTLA ACK last arrived on this socket, or `.None` before the first.
+pub fn Link.last_srtla_ack_age_ms(l: Link, now_ms: u64) -> Option<u64> {
+    if l.last_srtla_ack_ms == 0 { .None } else { .Some(now_ms.saturating_sub(l.last_srtla_ack_ms)) }
+}

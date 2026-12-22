@@ -1,0 +1,35 @@
+/// Questions about IP addresses that std leaves to the caller.
+namespace srtla_send
+
+/// `ip` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) turned into the IPv4 address it stands for.
+pub fn canonical_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V6(v6) => if v6.hi == 0 && v6.lo >> 32 == 0xffff { .V4(std.sys.Ipv4Addr.from_bits(v6.lo.to_u32())) } else { ip }
+        .V4(_) => ip
+    }
+}
+
+/// Whether the address is in fe80::/10, which needs an interface beside it to be routable.
+priv fn is_link_local(ip: std.sys.Ipv6Addr) -> bool { ip.hi >> 54 == 0x3fa }
+
+/// The first of a receiver's addresses that an uplink at `source` can reach. The fault is worded for the log.
+///
+/// A socket reaches only the family it was made in. A receiver's IPv4 and IPv6 names are taken to lead to the
+/// same place.
+pub fn select_remote_for_source(
+    addresses: [std.sys.SocketAddr], source: std.sys.IpAddr,
+) -> std.sys.SocketAddr fails { NoAddressForSource } {
+    let ipv4 = canonical_ip(source) is .V4(_)
+    for a in addresses {
+        if a.is_v4() == ipv4 { return a }
+    }
+    fail NoAddressForSource { source }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NoAddressForSource { source: std.sys.IpAddr }
+
+pub fn NoAddressForSource.text(e: NoAddressForSource) -> str {
+    let family = if canonical_ip(e.source) is .V4(_) { "IPv4" } else { "IPv6" }
+    "receiver has no $family address for source ${e.source.text()}"
+}

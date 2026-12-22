@@ -1,0 +1,97 @@
+namespace bond
+
+/// Feeds `rtt_ms` every `step_ms` for `span_ms` after `start_ms` and returns the time of the last sample.
+fn feed_rtt(mut r: Rtt, start_ms: u64, rtt_ms: u64, step_ms: u64, span_ms: u64) -> u64 {
+    let now_ms = start_ms
+    while now_ms < start_ms + span_ms {
+        now_ms += step_ms
+        r.update_estimate(rtt_ms, now_ms)
+    }
+    now_ms
+}
+
+test "the floor is the lowest sample and starts over with the link" {
+    let r = Rtt.new()
+    assert r.rtt_min_ms == 200.0 && r.smooth_rtt_ms() == 0.0
+    for sample in [(100u64, 0u64), (80, 10), (60, 20), (90, 30), (70, 40)] {
+        r.update_estimate(sample.0, 1_000_000 + sample.1)
+    }
+    assert r.rtt_min_ms == 60.0
+}
+
+test "the recent floor forgets in seconds and the long-term one in half a minute" {
+    let r = Rtt.new()
+    r.update_estimate(20, 1_000_000)
+    let t = feed_rtt(mut r, 1_000_000, 100, 100, 4_000)
+    assert r.rtt_min_fast_ms == 100.0 && r.rtt_min_ms == 20.0
+    let _ = feed_rtt(mut r, t, 100, 100, 30_000)
+    assert r.rtt_min_ms == 100.0
+}
+
+test "the floor survives a standing queue sampled at packet rate" {
+    let r = Rtt.new()
+    let t = feed_rtt(mut r, 1_000_000, 40, 5, 500)
+    let _ = feed_rtt(mut r, t, 600, 2, 10_000)
+    assert r.rtt_min_ms == 40.0 && r.queue_building_suspected()
+}
+
+test "jitter is not a queue and a slow climb is" {
+    let jittery = Rtt.new()
+    for i in 0..80u64 { jittery.update_estimate(if i % 2 == 0 { 40 } else { 60 }, 1_000_000 + i * 100) }
+    assert !jittery.queue_building_suspected()
+
+    let climbing = Rtt.new()
+    let t = feed_rtt(mut climbing, 1_000_000, 20, 100, 3_000)
+    assert !climbing.queue_building_suspected()
+    for i in 1..=60u64 { climbing.update_estimate(20 + i * 2, t + i * 100) }
+    assert climbing.queue_building_suspected()
+}
+
+test "the estimate settles and follows a rise" {
+    let r = Rtt.new()
+    for _ in 0..50u64 { r.update_estimate(50, 1_000_000) }
+    assert (r.estimated_rtt_ms - 50.0).abs() < 1.0 && r.is_stable()
+    for _ in 0..20u64 { r.update_estimate(80, 1_000_000) }
+    assert r.estimated_rtt_ms > 60.0
+}
+
+test "round trips of nothing or over ten seconds are refused" {
+    let r = Rtt.new()
+    assert r.record_round_trip(1_000, 1_000) is .None
+    assert r.record_round_trip(2_000, 1_000) is .None
+    assert r.record_round_trip(1_000, 11_001) is .None
+    assert !r.kalman_rtt.initialized && r.rtt_min_ms == 200.0
+    assert r.record_round_trip(1_000, 11_000) == Option.Some(10_000)
+}
+
+test "a keepalive from the future ends the wait without a sample" {
+    provide { std.Log.Null } {
+        let r = Rtt.new()
+        r.record_keepalive_sent(1_000_000)
+        assert r.handle_keepalive_response(wire.keepalive(2_000_000), "test", 1_000_000) is .None
+        assert !r.waiting_for_keepalive_response && !r.kalman_rtt.initialized && r.rtt_min_ms == 200.0
+        assert r.handle_keepalive_response(wire.keepalive(1_000_000), "test", 1_000_040) is .None
+        r.record_keepalive_sent(1_000_000)
+        assert r.handle_keepalive_response(wire.keepalive(1_000_000), "test", 1_000_040) == Option.Some(40)
+    }
+}
+
+test "a keepalive is timed only after three seconds without a sample" {
+    let r = Rtt.new()
+    r.update_estimate(50, 10_000)
+    r.maybe_record_keepalive_sent(13_000)
+    assert !r.waiting_for_keepalive_response
+    assert !r.needs_measurement(true, 1, 13_000) && r.needs_measurement(true, 1, 13_001)
+    assert !r.needs_measurement(false, 1, 13_001) && !r.needs_measurement(true, 0, 13_001)
+    r.maybe_record_keepalive_sent(13_001)
+    assert r.waiting_for_keepalive_response && r.last_keepalive_sent_ms == 13_001
+    assert !r.needs_measurement(true, 1, 20_000)
+}
+
+test "a link rejoins on its recent floor when that is lower" {
+    let r = Rtt.new()
+    assert r.rejoin_rtt_ms() == 0.0
+    r.update_estimate(40, 1_000)
+    r.update_estimate(4_000, 1_100)
+    assert r.smooth_rtt_ms() > 1_000.0 && r.rejoin_rtt_ms() == 40.0
+}

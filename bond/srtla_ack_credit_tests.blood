@@ -1,0 +1,83 @@
+/// Which link an SRTLA ACK proves when more than one has the sequence logged.
+namespace bond
+
+/// Two links whose last proof is ancient.
+fn credit_links() -> Vec<Link> {
+    let links = test_links(2, GATE_T0)
+    for l in mut links { l.last_ack_or_rtt_sample_ms = 1 }
+    links
+}
+
+fn credit_ack(mut links: [Link], tracker: SequenceTracker, idx: u64, seqs: [u32], now_ms: u64) needs { std.Log } {
+    apply_link_feedback(mut links, idx, tracker, false, Incoming { srtla_ack_numbers: seqs.to_vec() }, now_ms)
+}
+
+test "an ACK proves the link it arrived on, not another that logged the packet" {
+    provide { std.Log.Null } {
+        let links = credit_links()
+        for l in mut links { l.register_packet(4_242, GATE_T0) }
+        credit_ack(mut links, SequenceTracker.new(), 1, [4_242], GATE_T0)
+        assert links[1].last_ack_or_rtt_sample_ms == GATE_T0 && links[1].in_flight_packets == 0
+        assert links[0].last_ack_or_rtt_sample_ms == 1 && links[0].in_flight_packets == 1
+    }
+}
+
+test "an ACK on a healthy link settles a held link's packets but leaves its probes waiting" {
+    provide { std.Log.Null } {
+        let links = credit_links()
+        links[1].queue_probe_packet(numbered_packet(4_243), 4_243, GATE_T0)
+        links[1].take_batch(GATE_T0)
+        links[1].register_packet(4_244, GATE_T0)
+        credit_ack(mut links, SequenceTracker.new(), 0, [4_243, 4_244], GATE_T0)
+        assert links[1].last_ack_or_rtt_sample_ms == 1 && links[1].in_flight_packets == 0
+        assert links[1].probe_log.contains(4_243)
+    }
+}
+
+test "an ACK that comes after the packet was settled and resent elsewhere still proves its link" {
+    provide { std.Log.Null } {
+        let links = credit_links()
+        let tracker = SequenceTracker.new()
+        gate_send(mut links[0], 500, 1, GATE_T0)
+        links[0].handle_srt_ack(500, GATE_T0 + 5, false)
+        assert links[0].in_flight_packets == 0 && links[0].unproven_sends == 1
+        gate_send(mut links[1], 500, 1, GATE_T0 + 5)
+        tracker.insert(500, links[1].conn_id, GATE_T0 + 5)
+
+        credit_ack(mut links, tracker, 0, [500], GATE_T0 + 150)
+        assert links[0].last_ack_or_rtt_sample_ms == GATE_T0 + 150 && links[0].unproven_sends == 0
+        assert links[1].last_ack_or_rtt_sample_ms == 1
+
+        links[0].last_ack_or_rtt_sample_ms = 1
+        credit_ack(mut links, tracker, 1, [500], GATE_T0 + 160)
+        assert links[1].last_ack_or_rtt_sample_ms == GATE_T0 + 160
+        assert links[0].last_ack_or_rtt_sample_ms == 1
+    }
+}
+
+test "before registration an ACK proves only a packet the link still has logged" {
+    provide { std.Log.Null } {
+        let links = credit_links()
+        links[0].connected = false
+        let tracker = SequenceTracker.new()
+        for seq in [500u32, 600] {
+            gate_send(mut links[0], seq, 1, GATE_T0)
+            tracker.insert(seq, links[0].conn_id, GATE_T0)
+        }
+        links[0].handle_srt_ack(501, GATE_T0 + 5, false)
+        assert links[0].in_flight_packets == 1
+
+        credit_ack(mut links, tracker, 0, [500], GATE_T0 + 50)
+        assert links[0].last_ack_or_rtt_sample_ms == 1 && links[0].unproven_sends == 2
+        credit_ack(mut links, tracker, 0, [600], GATE_T0 + 60)
+        assert links[0].in_flight_packets == 0 && links[0].unproven_sends == 0
+        assert links[0].last_ack_or_rtt_sample_ms == GATE_T0 + 60
+        assert links[0].srtla_ack_entries_total == 0 && links[0].last_srtla_ack_age_ms(GATE_T0 + 60) is .None
+
+        links[0].connected = true
+        gate_send(mut links[0], 700, 1, GATE_T0 + 70)
+        links[0].last_ack_or_rtt_sample_ms = 1
+        credit_ack(mut links, tracker, 0, [500], GATE_T0 + 80)
+        assert links[0].last_ack_or_rtt_sample_ms == GATE_T0 + 80 && links[0].unproven_sends == 0
+    }
+}

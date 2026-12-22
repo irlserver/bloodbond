@@ -1,0 +1,89 @@
+namespace srtla_send
+
+/// The most detailed level `directives` let through for `target`, or "off".
+priv fn loudest_level(directives: str, target: str) -> str {
+    let (filter, _) = LogFilter.parse(directives)
+    let loudest = "off"
+    for level in [std.log.Level.Error, .Warn, .Info, .Debug, .Trace] {
+        if filter.allows(level, target) { loudest = LOG_LEVEL_NAMES[log_verbosity(level).to_u64()].clone() }
+    }
+    loudest
+}
+
+test "without a usable directive only errors are logged" {
+    for text in ["", ",,", "=info", "a=bad"] { assert loudest_level(text, "srtla_send") == "error" }
+}
+
+test "a bare level covers every target, by name in any case or by number" {
+    assert loudest_level("info", "any") == "info" && loudest_level("WARN", "any") == "warn"
+    assert loudest_level("0", "any") == "off" && loudest_level("5", "any") == "trace"
+    assert loudest_level("off", "any") == "off"
+    // This is not a level, so it names a target.
+    assert loudest_level("6", "any") == "off" && loudest_level("6", "6") == "trace"
+}
+
+test "a target covers what starts with it and nothing else" {
+    assert loudest_level("srtla_send=debug", "srtla_send::sender") == "debug"
+    assert loudest_level("srtla_send=debug", "srtla_core") == "off"
+    assert loudest_level("srtla", "srtla_core") == "trace" && loudest_level("srtla=", "srtla_core") == "trace"
+}
+
+test "the longest matching target decides, in any order" {
+    for text in ["info,srtla_send=warn,srtla_send::net=trace", "srtla_send::net=trace,srtla_send=warn,info"] {
+        assert loudest_level(text, "srtla_core") == "info"
+        assert loudest_level(text, "srtla_send::sender") == "warn"
+        assert loudest_level(text, "srtla_send::net::socket") == "trace"
+    }
+    assert loudest_level("info,srtla_send=off", "srtla_send") == "off"
+}
+
+test "a later directive for the same target replaces the earlier one" {
+    assert loudest_level("info,off", "a") == "off" && loudest_level("a=off,a=info", "a") == "info"
+}
+
+test "directives without a meaning are named and the others still count" {
+    let (filter, rejected) = LogFilter.parse("foo=bar,!x,info")
+    assert rejected.len() == 2 && filter.allows(.Info, "a")
+    assert rejected[0] == "ignoring `foo=bar`: error parsing level filter: expected one of "
+        .concat("\"off\", \"error\", \"warn\", \"info\", \"debug\", \"trace\", or a number 0-5")
+    assert rejected[1] == "ignoring `!x`: invalid filter directive"
+}
+
+test "a directive for spans is accepted and enables nothing" {
+    let (filter, rejected) = LogFilter.parse("[span]=info")
+    assert rejected.is_empty() && !filter.allows(.Error, "a")
+}
+
+test "the environment picks the filter and the color" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert log_options().color
+        std.sys.Env.Test.set("NO_COLOR", "")
+        assert log_options().color
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        std.sys.Env.Test.set("RUST_LOG", "debug,!x")
+        let options = log_options()
+        assert !options.color && options.filter.allows(.Debug, "a")
+        assert std.sys.Stdio.Capture.stderr_text()? == "ignoring `!x`: invalid filter directive\n"
+    }
+}
+
+test "a line has the time, the level, the message and the fields" {
+    let at = std.time.parse_rfc3339("2026-01-02T03:04:05.006789999Z")?
+    let fields = [std.log.Field.Str("addr", "a b"), .Int("n", -2), .Uint("m", 3), .Bool("up", true)]
+    assert log_line(at, .Warn, "hello", fields, false)
+        == "2026-01-02T03:04:05.006789Z  WARN hello addr=a b n=-2 m=3 up=true\n"
+    assert log_line(at, .Error, "x", [], false) == "2026-01-02T03:04:05.006789Z ERROR x\n"
+}
+
+test "color marks the time, the level and the field names" {
+    let at = std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+    assert log_line(at, .Info, "hi", [.Str("k", "v")], true)
+        == "\u{1b}[2m1970-01-01T00:00:00.000000Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m hi "
+            .concat("\u{1b}[3mk\u{1b}[0m\u{1b}[2m=\u{1b}[0mv\n")
+}
+
+test "a message cannot steer the terminal" {
+    let at = std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+    let line = log_line(at, .Info, "a\u{1b}[31m\u{7f}\u{9b}\tbé", [], false)
+    assert line.ends_with(" INFO a\\x1b[31m\\x7f\\u{9b}\tbé\n")
+}

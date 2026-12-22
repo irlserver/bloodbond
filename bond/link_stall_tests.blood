@@ -1,0 +1,158 @@
+/// The thresholds one link is judged by. How the pool uses them is tested with selection.
+namespace bond
+
+/// A link with `in_flight` packets out whose last proof and last packet came in at 100000.
+fn loaded_link(in_flight: i32, rtt_ms: u64) -> Link {
+    let l = test_link(100_000)
+    if rtt_ms > 0 { l.rtt.update_estimate(rtt_ms, 100_000) }
+    l.in_flight_packets = in_flight
+    l.last_ack_or_rtt_sample_ms = 100_000
+    l
+}
+
+test "the staleness window follows the round trip between its bounds" {
+    assert loaded_link(0, 0).effective_stall_stale_ms(3_000) == 3_000
+    assert loaded_link(0, 50).effective_stall_stale_ms(3_000) == 1_000
+    assert loaded_link(0, 400).effective_stall_stale_ms(3_000) == 1_600
+    assert loaded_link(0, 900).effective_stall_stale_ms(3_000) == 3_000
+    assert loaded_link(0, 50).effective_stall_stale_ms(500) == 500
+}
+
+test "the silence window follows the round trip between its bounds" {
+    assert loaded_link(0, 0).silence_pull_window_ms(3_000) == 250
+    assert loaded_link(0, 50).silence_pull_window_ms(3_000) == 250
+    assert loaded_link(0, 300).silence_pull_window_ms(3_000) == 600
+    assert loaded_link(0, 2_000).silence_pull_window_ms(3_000) == 3_000
+}
+
+test "a backlog with stale proof is a stall" {
+    let l = loaded_link(32, 50)
+    assert !l.is_stalled(100_999, 32, 3_000)
+    assert l.stall_arm(101_000, 32, 3_000) == Option.Some(StallCause.Backlog)
+    l.in_flight_packets = 31
+    assert !l.is_stalled(200_000, 32, 3_000)
+    l.in_flight_packets = 32
+    l.last_ack_or_rtt_sample_ms = 0
+    assert !l.is_stalled(200_000, 32, 3_000)
+}
+
+test "fifty unproven sends are a stall after a longer wait" {
+    let l = loaded_link(0, 50)
+    l.first_unproven_send_ms = 100_010
+    l.unproven_sends = 49
+    assert !l.is_stalled(200_000, 32, 3_000)
+    l.unproven_sends = 50
+    assert !l.unproven_sends_due(100_109) && l.unproven_sends_due(100_110)
+    assert !l.is_stalled(101_499, 32, 3_000)
+    assert l.stall_arm(101_500, 32, 3_000) == Option.Some(StallCause.UnprovenSends)
+}
+
+test "the latch engages at once and releases after an unbroken run of proof" {
+    provide { std.Log.Null } {
+        let l = loaded_link(32, 50)
+        l.update_stall_latch(101_000, 32, 3_000)
+        assert l.stall_latched() && l.stall_gate_events == 1 && l.stall_rejoin_backoff == 1
+        l.in_flight_packets = 0
+        l.update_stall_latch(101_600, 32, 3_000)
+        assert l.stall_latched() && l.stall_recovery_since_ms == 0
+
+        l.last_ack_or_rtt_sample_ms = 102_000
+        l.update_stall_latch(102_000, 32, 3_000)
+        assert l.stall_recovery_since_ms == 102_000
+        l.update_stall_latch(103_500, 32, 3_000)
+        assert l.stall_recovery_since_ms == 0
+
+        l.last_ack_or_rtt_sample_ms = 104_000
+        l.update_stall_latch(104_000, 32, 3_000)
+        l.last_ack_or_rtt_sample_ms = 105_000
+        l.update_stall_latch(105_999, 32, 3_000)
+        assert l.stall_latched()
+        l.update_stall_latch(106_000, 32, 3_000)
+        assert !l.stall_latched() && l.stall_released_at_ms == 106_000
+        assert l.stall_rejoin_ramp_ms == 2_000 && l.stall_rejoin_ramp_from_stall_gate
+
+        l.in_flight_packets = 32
+        l.update_stall_latch(106_100, 32, 3_000)
+        assert l.stall_gate_events == 2 && l.stall_rejoin_backoff == 2
+    }
+}
+
+test "proof slower than the receiver's buffer does not release the latch" {
+    provide { std.Log.Null } {
+        let l = loaded_link(0, 800)
+        l.stall_latched_since_ms = 1
+        l.delay_budget_ms = 399
+        l.update_stall_latch(100_000, 32, 3_000)
+        assert l.stall_recovery_since_ms == 0
+        l.delay_budget_ms = 400
+        l.update_stall_latch(100_000, 32, 3_000)
+        assert l.stall_recovery_since_ms == 100_000
+    }
+}
+
+test "a silent link is pulled once and let go when it speaks" {
+    provide { std.Log.Null } {
+        let l = loaded_link(32, 50)
+        l.update_silence_pull(100_249, 32, 3_000)
+        assert !l.silence_pulled
+        l.update_silence_pull(100_250, 32, 3_000)
+        l.update_silence_pull(100_300, 32, 3_000)
+        assert l.silence_pulled && l.silence_pulls == 1 && l.silence_pull_on_backlog
+        l.in_flight_packets = 0
+        l.update_silence_pull(100_400, 32, 3_000)
+        assert l.silence_pulled
+        l.last_received = .Some(100_450)
+        l.update_silence_pull(100_460, 32, 3_000)
+        assert !l.silence_pulled
+    }
+}
+
+test "a pull that outlasts the proof becomes a stall, later without a backlog" {
+    provide { std.Log.Null } {
+        for case in [(true, 101_000u64), (false, 101_500)] {
+            let l = loaded_link(0, 50)
+            l.silence_pulled = true
+            l.silence_pull_on_backlog = case.0
+            l.update_stall_latch(case.1 - 1, 32, 3_000)
+            assert !l.stall_latched()
+            l.update_stall_latch(case.1, 32, 3_000)
+            assert l.stall_latched()
+        }
+    }
+}
+
+test "a stalled link is held out only while another can carry" {
+    provide { std.Log.Null } {
+        let l = loaded_link(32, 50)
+        assert l.refresh_stall_state(100_100, Settings { conn_timeout_ms: 9_000, negotiated_latency_ms: 700 })
+        assert l.conn_timeout_ms == 9_000 && l.delay_budget_ms == 700
+        assert !l.refresh_stall_state(101_000, Settings {})
+        l.apply_stall_gate_decision(false)
+        assert !l.stall_gated
+        l.apply_stall_gate_decision(true)
+        assert l.stall_gated && !l.is_eligible_for_priority_override(101_000)
+    }
+}
+
+test "switching the guard off clears it and leaves other ramps" {
+    provide { std.Log.Null } {
+        for from_stall in [true, false] {
+            let l = loaded_link(32, 50)
+            let _ = l.refresh_stall_state(101_000, Settings {})
+            l.stall_gated = true
+            l.arm_rejoin_ramp(101_000, 2_000, from_stall)
+            assert !l.refresh_stall_state(101_100, Settings { stall_deselect: false })
+            assert !l.stall_gated && !l.silence_pulled && !l.stall_latched() && l.stall_rejoin_backoff == 0
+            assert l.stall_gate_events == 1 && l.silence_pulls == 1
+            assert l.is_rejoin_ramping(101_100) == !from_stall
+        }
+    }
+}
+
+test "one in a hundred packets is a probe" {
+    let l = test_link(1_000)
+    for _ in 0..2u64 {
+        for i in 1..=100u64 { assert l.stall_probe_due() == (i == 100) }
+        assert l.stall_probe_counter == 0
+    }
+}

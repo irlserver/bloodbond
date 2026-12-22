@@ -1,0 +1,256 @@
+/// Whole runs of a bond with a link that dies, or that only looks as if it did.
+namespace bond
+
+const SIM_ALIVE: SimPath = .Alive { loss: 0 }
+/// Rates, in packets a second, at which a dead link reaches the count of unproven sends before the
+/// shortest staleness is over: about 0.7 Mbit/s and up.
+const SIM_RATES: [u64; 3] = [67, 100, 400]
+
+/// The first link fails after 20 s and heals after `heal_ms`.
+fn sim_cut(path: SimPath, heal_ms: u64) -> [SimStep; 2] {
+    [SimStep { at_ms: 20_000, link: 0, path }, SimStep { at_ms: heal_ms, link: 0, path: SIM_ALIVE }]
+}
+
+/// Both links lose packets from 5 s on, so many in a thousand each way.
+fn sim_lossy(loss: [u32; 2]) -> [SimStep; 2] {
+    [
+        SimStep { at_ms: 5_000, link: 0, path: .Alive { loss: loss[0] } },
+        SimStep { at_ms: 5_000, link: 1, path: .Alive { loss: loss[1] } },
+    ]
+}
+
+/// Whether the cut link got its last packet by `limit_ms` after the cut.
+fn sim_fed_at_most(o: SimOutcome, limit_ms: u64) -> bool { (o.last_payload_ms ?? 0) <= limit_ms }
+
+test "a dead path gets no more packets after 1600 ms, and the receiver misses nothing" {
+    provide { std.Log.Null } {
+        for (path, seed) in [(SimPath.DeadInbound, 0x5eed_0001u64), (.Blackhole, 0x5eed_0002)] {
+            for rate in SIM_RATES {
+                let s = DeadLinkSim.new([7, 7], seed ^ rate)
+                let o = s.run(rate, 70_000, sim_cut(path, 50_000), 0)
+                assert o.gated_after_ms is .Some(_)
+                assert sim_fed_at_most(o, 1_600)
+                assert s.receiver_drops == 0
+            }
+        }
+    }
+}
+
+test "a link that is held out gets no packet, new or resent, while it is dead" {
+    provide { std.Log.Null } {
+        for path in [SimPath.DeadInbound, .Blackhole] {
+            for rate in [30u64, 67, 100, 400] {
+                let s = DeadLinkSim.new([7, 25], 0x5eed_0003 ^ rate)
+                let o = s.run(rate, 70_000, sim_cut(path, 50_000), 0)
+                assert o.payload_after_gate == 0
+            }
+        }
+    }
+}
+
+test "a path that heals before its link times out is let back in once, after the dwell" {
+    provide { std.Log.Null } {
+        for path in [SimPath.DeadInbound, .Blackhole] {
+            for rate in SIM_RATES {
+                let s = DeadLinkSim.new([7, 7], 0x5eed_0004 ^ rate)
+                let back_ms = s.run(rate, 60_000, sim_cut(path, 28_000), 0).readmitted_after_ms ?? 0
+                assert back_ms >= 2_000 && back_ms <= 4_000
+                assert s.links[0].stall_gate_events == 1 && s.receiver_drops == 0
+            }
+        }
+    }
+}
+
+test "either link of an uneven and jittery pair is caught when it dies" {
+    provide { std.Log.Null } {
+        for (watch, rate) in [(0u64, 67u64), (0, 103), (1, 103), (0, 401)] {
+            for path in [SimPath.DeadInbound, .Blackhole] {
+                for seed in 0..4u64 {
+                    let s = DeadLinkSim.jittered([7, 25], 0xd00d ^ rate ^ seed << 20)
+                    let o = s.run(rate, 40_000, [SimStep { at_ms: 20_000 + seed * 131, link: watch, path }], watch)
+                    assert sim_fed_at_most(o, 1_600)
+                    assert s.links[watch].stall_gate_events <= 1
+                }
+            }
+        }
+    }
+}
+
+/// At low rates the count of unproven sends sets the pace. A link that selection had mostly given up
+/// on may then still get a stray packet until it times out, so only that trickle is bounded.
+test "at low rates a dead link gets at most a trickle after five seconds" {
+    provide { std.Log.Null } {
+        for rtt_ms in [[30u64, 30], [7, 25]] {
+            for path in [SimPath.DeadInbound, .Blackhole] {
+                for rate in [20u64, 30, 40, 50] {
+                    let fresh: u64 = 0
+                    let late: u64 = 0
+                    for seed in 0..8u64 {
+                        let s = DeadLinkSim.jittered(rtt_ms, 0xdead ^ rate ^ seed << 20)
+                        let o = s.run(rate, 40_000, [SimStep { at_ms: 20_000 + seed * 131, link: 0, path }], 0)
+                        fresh += o.fresh_while_cut
+                        late += o.payload_after_5s
+                    }
+                    assert late * 10 <= fresh
+                }
+            }
+        }
+    }
+}
+
+test "classic mode drops a dead link and keeps lossy ones" {
+    provide { std.Log.Null } {
+        for rate in SIM_RATES {
+            let lossy = DeadLinkSim.jittered([7, 25], 0xc1a5 ^ rate)
+            lossy.settings.mode = .Classic
+            lossy.settings.quality_enabled = false
+            lossy.run(rate, 60_000, sim_lossy([20, 20]), 0)
+            assert lossy.never_held_out()
+
+            let dead = DeadLinkSim.jittered([7, 25], 0xc1a6 ^ rate)
+            dead.settings.mode = .Classic
+            dead.settings.quality_enabled = false
+            let o = dead.run(rate, 40_000, [SimStep { at_ms: 20_000, link: 0, path: .DeadInbound }], 0)
+            assert sim_fed_at_most(o, 1_600)
+        }
+    }
+}
+
+test "a link that loses up to a tenth each way is never held out" {
+    provide { std.Log.Null } {
+        for loss in [50u32, 100] {
+            for rate in [30u64, 100, 400] {
+                let s = DeadLinkSim.new([7, 7], 0x5eed_0005 ^ rate ^ loss.to_u64())
+                s.run(rate, 125_000, sim_lossy([loss, 0]), 0)
+                assert s.never_held_out()
+            }
+        }
+    }
+}
+
+test "a link that loses a fifth each way is held out for at most a hundredth of the time" {
+    provide { std.Log.Null } {
+        let held_ms: u64 = 0
+        let total_ms: u64 = 0
+        for rate in [67u64, 103, 401] {
+            for seed in 0..4u64 {
+                let s = DeadLinkSim.jittered([7, 25], 0x2020 ^ rate ^ seed << 20)
+                s.run(rate, 125_000, sim_lossy([200, 0]), 0)
+                held_ms += s.held_out_ms[0]
+                total_ms += 120_000
+            }
+        }
+        assert held_ms * 100 <= total_ms
+    }
+}
+
+/// Runs two lossy links at low rates, for three minutes each time. A live link is held out only when
+/// an echo and all ACKs of the same stretch get lost together. That is rare but not impossible in a
+/// sweep of this size, so it is bounded.
+fn sim_poor_coverage(rtt_ms: [u64; 2], loss: u32) -> (u64, u64) needs { std.Log } {
+    let latches: u64 = 0
+    let held_ms: u64 = 0
+    for rate in [20u64, 25, 30, 40, 50, 67] {
+        for seed in 0..6u64 {
+            let s = DeadLinkSim.jittered(rtt_ms, 0xf00d ^ rate ^ seed << 20 ^ loss.to_u64())
+            s.run(rate, 185_000, sim_lossy([loss, loss]), 0)
+            latches += s.links[0].stall_gate_events + s.links[1].stall_gate_events
+            held_ms += s.held_out_ms[0] + s.held_out_ms[1]
+        }
+    }
+    (latches, held_ms)
+}
+
+test "two links that lose a twentieth each way at low rates are never held out on equal round trips" {
+    provide { std.Log.Null } { assert sim_poor_coverage([30, 30], 50) == (0, 0) }
+}
+
+test "two links that lose a tenth each way at low rates are never held out on equal round trips" {
+    provide { std.Log.Null } { assert sim_poor_coverage([30, 30], 100) == (0, 0) }
+}
+
+test "two links that lose a twentieth each way at low rates are never held out on unequal round trips" {
+    provide { std.Log.Null } { assert sim_poor_coverage([7, 25], 50) == (0, 0) }
+}
+
+test "two links that lose a tenth each way on unequal round trips are held out at most twice in two hours" {
+    provide { std.Log.Null } {
+        let (latches, held_ms) = sim_poor_coverage([7, 25], 100)
+        assert latches <= 2 && held_ms <= 10_000
+    }
+}
+
+/// 40 packets a second over two sound links, except that nothing the receiver sends on the first gets
+/// back for `gap_ms` after 20 s, or none of its SRTLA ACKs.
+fn sim_return_gap(rtt_ms: [u64; 2], gap_ms: u64, acks_only: bool) -> DeadLinkSim needs { std.Log } {
+    let s = DeadLinkSim.new(rtt_ms, 0x9a90 ^ gap_ms)
+    let gap = SimSpan { from_ms: 20_000, to_ms: 20_000 + gap_ms }
+    if acks_only { s.ack_gap[0] = gap } else { s.return_gap[0] = gap }
+    s.run(40, 50_000, [], 0)
+    s
+}
+
+test "a link whose echoes arrive is not held out for missing SRTLA ACKs" {
+    provide { std.Log.Null } {
+        for gap_ms in [1_000u64, 3_000, 6_000] {
+            assert sim_return_gap([7, 25], gap_ms, true).never_held_out()
+            assert sim_return_gap([30, 30], gap_ms, true).never_held_out()
+        }
+    }
+}
+
+test "a live link that hears nothing back is held out once and rejoins when it does" {
+    provide { std.Log.Null } {
+        for rtt_ms in [[7u64, 25], [30, 30]] {
+            for gap_ms in [500u64, 1_000] { assert sim_return_gap(rtt_ms, gap_ms, false).never_held_out() }
+            for gap_ms in [2_000u64, 3_000, 6_000] {
+                let s = sim_return_gap(rtt_ms, gap_ms, false)
+                assert s.held_spans[0].len() == 1 && s.held_spans[1].is_empty()
+                let held = s.held_spans[0][0]
+                assert held.from_ms >= 21_000 && held.from_ms < 21_000 + gap_ms
+                assert held.to_ms >= 21_500 + gap_ms && held.to_ms <= 23_000 + gap_ms
+                assert s.links[0].stall_gate_events == 1 && s.max_backoff == [1, 1]
+                assert s.receiver_drops == 0
+            }
+        }
+    }
+}
+
+/// The faster link is limited, so that the slower one carries a real share. It has to earn proof with
+/// its own ACKs then, and not only with echoes.
+test "a sound link with the slower way back is never held out" {
+    provide { std.Log.Null } {
+        let bonds = [([20u64, 40], 97u64, 60u64), ([7, 25], 103, 60), ([30, 30], 67, 0), ([40, 80], 151, 90)]
+        for (rtt_ms, rate, capacity) in bonds {
+            for seed in 0..4u64 {
+                let s = DeadLinkSim.jittered(rtt_ms, 0xabc0_0000 ^ rate ^ seed << 20)
+                s.capacity[0] = capacity
+                s.run(rate, 120_000, [], 0)
+                assert s.never_held_out() && s.share(1) >= 0.2 && s.max_proof_age_ms[1] < 800
+            }
+        }
+    }
+}
+
+test "a much slower link that also loses packets keeps its place" {
+    provide { std.Log.Null } {
+        for (loss, rate) in [([20u32, 20], 400u64), ([10, 10], 800), ([30, 20], 400)] {
+            for seed in 0..2u64 {
+                let s = DeadLinkSim.jittered([7, 150], 0x7150 ^ rate ^ seed << 20)
+                s.capacity[0] = rate * 3 / 4
+                s.run(rate, 125_000, sim_lossy(loss), 0)
+                assert s.never_held_out()
+            }
+        }
+    }
+}
+
+test "packets overtaken on a slower link do not cost the fast one its place" {
+    provide { std.Log.Null } {
+        for rate in [30u64, 100, 400] {
+            let s = DeadLinkSim.new([7, 60], 0x5eed_0006 ^ rate)
+            s.run(rate, 60_000, [], 0)
+            assert s.never_held_out()
+        }
+    }
+}

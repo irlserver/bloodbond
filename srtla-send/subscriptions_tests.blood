@@ -1,0 +1,36 @@
+namespace srtla_send
+
+test "an event goes to every subscriber of its topic and to nobody else" {
+    let s = Subscriptions.new()
+    let followed: [(u64, Topic)] = [(1, .Stats), (2, .Stats), (2, .PriorityWindow)]
+    for (client, topic) in followed { let _ = s.subscribe(client, topic) }
+    let events = s.events(.Stats, "{\"x\":1}")
+    assert [e.client for e in events] == [1, 2]
+    assert events[1].line == r#"{"jsonrpc":"2.0","method":"stats.update","params":{"subscription_id":"sub-1","data":{"x":1}}}"#
+    assert s.events(.PriorityWindow, "{}")[0].id == "sub-2"
+}
+
+test "subscribing again to the same topic returns the same id" {
+    let s = Subscriptions.new()
+    assert s.subscribe(1, .Stats) == .Some("sub-0")
+    assert s.subscribe(1, .Stats) == .Some("sub-0")
+    assert s.subscribe(2, .Stats) == .Some("sub-1")
+    assert s.count() == 2
+}
+
+test "only the client that has a subscription can end it" {
+    let s = Subscriptions.new()
+    let _ = s.subscribe(1, .Stats)
+    assert !s.unsubscribe(2, "sub-0")
+    assert s.unsubscribe(1, "sub-0")
+    assert !s.has_topic(.Stats)
+}
+
+test "the limit counts every client, and a client that leaves makes room" {
+    let s = Subscriptions.new()
+    for client in 0..MAX_SUBSCRIPTIONS { assert s.subscribe(client, .Stats) is .Some }
+    assert s.subscribe(99, .Stats) is .None
+    assert s.subscribe(5, .Stats) == .Some("sub-5")
+    s.drop_client(5)
+    assert s.subscribe(99, .Stats) == .Some("sub-64")
+}

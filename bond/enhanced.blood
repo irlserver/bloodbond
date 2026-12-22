@@ -1,0 +1,207 @@
+/// Selection that weighs each link's capacity by how it has behaved.
+///
+/// It decides again for every packet on purpose. A queued packet counts as in flight, so each choice
+/// lowers the chosen link's score, and that feedback is what keeps queues short. Holding a choice for
+/// any length of time would let one link's queue run away.
+namespace bond
+
+priv const ENHANCED_LOG: str = "srtla_core::selection::enhanced"
+
+/// Packets a link may have in flight, in multiples of what fits on its path at its target rate. The
+/// slack is for bursts.
+priv const IN_FLIGHT_CAP_BDP_MULT: f64 = 1.5
+/// How much better another link must score before selection leaves the current one.
+priv const SWITCH_THRESHOLD: f64 = 1.10
+/// Least a link at its target rate keeps of its score. It needs some traffic to show it has recovered.
+priv const CC_SOFT_CAP_FLOOR: f64 = 0.10
+/// What a link that is weak for its small share keeps of its score. A trickle lets it earn the share
+/// back. With none it would stay weak for good.
+priv const GATED_LINK_PENALTY: f64 = 0.02
+
+/// How many times shorter another link's round trip must be to take over as sole carrier, and how long
+/// a carrier keeps the role regardless. The weak-link verdicts need as long to change.
+priv const SOLE_CARRIER_MARGIN: f64 = 2.0
+priv const SOLE_CARRIER_MIN_HOLD_MS: u64 = 2000
+/// How long a link that was held out here takes to get its full score back.
+priv const HELD_OUT_REJOIN_RAMP_MS: u64 = 2000
+
+/// The best link by quality-weighted score, unless the current one is nearly as good.
+///
+/// A late link is held out while a healthy one has room, because every packet it carries is a gap the
+/// receiver waits for. When no link is healthy, one is elected to carry everything.
+@inline
+pub fn select_enhanced(mut links: [Link], last_idx: Option<u64>, now_ms: u64, quality_enabled: bool) -> Option<u64>
+    needs { std.Log }
+{
+    let any_healthy = false
+    let any_with_room = for l in links {
+        if !can_carry(l, now_ms) || l.weak || l.loss_degraded { continue }
+        any_healthy = true
+        if !in_flight_cap_exceeded(l) { break true }
+    } else { false }
+    let carrier = elect_sole_carrier(mut links, now_ms, any_healthy)
+
+    let best: Option<u64> = .None
+    let best_score = -1.0
+    let current_score: Option<f64> = .None
+    for i in 0..links.len() {
+        let usable = can_carry(links[i], now_ms)
+        let outvoted = match carrier { .Some(c) => c != i, .None => false }
+        let excluded = usable && (outvoted || any_with_room && links[i].is_late_for_exclusion())
+        links[i].set_quality_excluded(excluded, now_ms, HELD_OUT_REJOIN_RAMP_MS)
+        if !usable || excluded || any_with_room && in_flight_cap_exceeded(links[i]) { continue }
+
+        let gate = if any_with_room && links[i].weak { GATED_LINK_PENALTY } else { 1.0 }
+        let score = enhanced_score(mut links[i], now_ms, quality_enabled, gate)
+        if last_idx == Option.Some(i) { current_score = .Some(score) }
+        if score > best_score {
+            best_score = score
+            best = .Some(i)
+        }
+    }
+
+    if best != last_idx && current_score is .Some(current) && best_score < current * SWITCH_THRESHOLD {
+        if now_ms % 1000 < 10 && std.Log.enabled(.Debug, ENHANCED_LOG) { log_hysteresis(current, best_score) }
+        return last_idx
+    }
+    best
+}
+
+/// Whether a link is usable at all, whatever its quality.
+@inline
+priv fn can_carry(l: Link, now_ms: u64) -> bool {
+    !l.is_timed_out(now_ms) && l.is_schedulable() && !l.stall_gated
+}
+
+@inline
+priv fn enhanced_score(mut l: Link, now_ms: u64, quality_enabled: bool, gate: f64) -> f64 needs { std.Log } {
+    let base = l.effective_base_score(now_ms)
+    let cap = cc_soft_cap_multiplier(l)
+    if !quality_enabled { return base * cap * gate }
+    let quality = l.cached_quality_multiplier(now_ms, calculate_quality_multiplier)
+    let score = base * quality * cap * gate
+    if quality < 1.0 && std.Log.enabled(.Debug, ENHANCED_LOG) { log_quality_state(l, quality, base, score, now_ms) }
+    score
+}
+
+/// Whether the role of sole carrier should move to a link with a shorter round trip.
+///
+/// The score cannot decide this. The carrier has all the packets in flight, so an idle link always
+/// scores better and the role would swing back and forth. A link that was never measured (0) neither
+/// gains nor loses the role.
+pub fn sole_carrier_handover(
+    incumbent_rtt_ms: f64
+    challenger_rtt_ms: f64
+    held_for_ms: u64
+    hold_min_ms: u64
+    margin: f64
+) -> bool {
+    if held_for_ms < hold_min_ms { return false }
+    if !is_finite(incumbent_rtt_ms) || !is_finite(challenger_rtt_ms) { return false }
+    if incumbent_rtt_ms <= 0.0 || challenger_rtt_ms <= 0.0 { return false }
+    challenger_rtt_ms * margin <= incumbent_rtt_ms
+}
+
+/// While no link is healthy, picks one to carry the whole stream and holds the others out.
+///
+/// Ranking failing links per packet would spread the stream over paths whose delays differ tenfold, and
+/// the receiver would stall on the slowest. Staying with any one of them is better. The carrier keeps
+/// the role until it becomes unusable or another link is clearly faster.
+///
+/// Returns `.None` when a link is healthy, or when none can carry at all.
+priv fn elect_sole_carrier(mut links: [Link], now_ms: u64, any_healthy: bool) -> Option<u64> needs { std.Log } {
+    if any_healthy {
+        for l in mut links { l.release_sole_carrier(now_ms, HELD_OUT_REJOIN_RAMP_MS) }
+        return .None
+    }
+
+    let incumbent: Option<u64> = .None
+    // The shortest round trip wins. Capacity decides only among links that were never measured, and
+    // only when no link was.
+    let fastest: Option<u64> = .None
+    let fastest_rtt_ms = 0.0
+    let widest: Option<u64> = .None
+    let widest_score: i32 = 0
+    for i in 0..links.len() {
+        let l = links[i]
+        if !can_carry(l, now_ms) { continue }
+        let rtt_ms = l.rtt.smooth_rtt_ms()
+        if rtt_ms > 0.0 {
+            if fastest is .None || rtt_ms < fastest_rtt_ms {
+                fastest = .Some(i)
+                fastest_rtt_ms = rtt_ms
+            }
+        } else if widest is .None || l.get_score() > widest_score {
+            widest = .Some(i)
+            widest_score = l.get_score()
+        }
+        if l.sole_carrier { incumbent = .Some(i) }
+    }
+
+    let carrier = if incumbent is .Some { incumbent } else if fastest is .Some { fastest } else { widest }
+    if incumbent is .Some(held) && fastest is .Some(challenger) && challenger != held {
+        let held_for_ms = now_ms.saturating_sub(links[held].sole_carrier_since_ms)
+        let rtt_ms = links[held].rtt.smooth_rtt_ms()
+        if sole_carrier_handover(rtt_ms, fastest_rtt_ms, held_for_ms, SOLE_CARRIER_MIN_HOLD_MS, SOLE_CARRIER_MARGIN) {
+            carrier = fastest
+        }
+    }
+
+    // Electing the same link again is no handover. If it restarted the hold, a sibling that flaps
+    // between weak and healthy would keep a better link from ever taking over.
+    let handover = incumbent is .Some && carrier != incumbent
+    for i in 0..links.len() {
+        let lost = carrier is .Some && can_carry(links[i], now_ms)
+        links[i].set_sole_carrier(carrier == Option.Some(i), handover, lost, now_ms, HELD_OUT_REJOIN_RAMP_MS)
+    }
+    carrier
+}
+
+/// Most packets a link should have in flight: what fits on its path at its target rate, with some
+/// slack, and at least one. `.None` while the link has no target.
+///
+/// It scales with the link's own round trip, so a satellite link gets the deep pipe it needs and a
+/// fibre link does not build a queue.
+pub fn in_flight_cap_packets(cc_target_bps: u64, rtt_min_ms: f64) -> Option<i32> {
+    if cc_target_bps == 0 { return .None }
+    let rtt_ms = if is_finite(rtt_min_ms) && rtt_min_ms > 0.0 { rtt_min_ms } else { 1.0 }
+    let bytes = cc_target_bps.to_f64() * (rtt_ms / 1000.0) / 8.0 * IN_FLIGHT_CAP_BDP_MULT
+    .Some(std.num.max((bytes / SRT_PAYLOAD_BYTES.to_f64()).to_i32(), 1))
+}
+
+@inline
+pub fn in_flight_cap_exceeded(l: Link) -> bool {
+    match in_flight_cap_packets(l.cc_target_bps, l.rtt.rtt_min_ms) {
+        .Some(cap) => l.in_flight_packets > cap
+        .None => false
+    }
+}
+
+/// How much of its score a link keeps as its throughput nears its target. 1 without a target or
+/// traffic.
+priv fn cc_soft_cap_multiplier(l: Link) -> f64 {
+    let measured = l.bitrate.current_bitrate_bps
+    if l.cc_target_bps == 0 || measured <= 0.0 { return 1.0 }
+    let target = l.cc_target_bps.to_f64()
+    ((target - measured) / target).max(CC_SOFT_CAP_FLOOR)
+}
+
+priv fn log_hysteresis(current: f64, best: f64) needs { std.Log } {
+    let now = std.text.fmt_f64_fixed_ties_even(current, 1)
+    let other = std.text.fmt_f64_fixed_ties_even(best, 1)
+    let needed = std.text.fmt_f64_fixed_ties_even(current * SWITCH_THRESHOLD, 1)
+    std.Log.log(.Debug, ENHANCED_LOG,
+        "Score hysteresis: staying with current connection (current: $now, best: $other, threshold: $needed)", [])
+}
+
+priv fn log_quality_state(l: Link, quality: f64, base: f64, score: f64, now_ms: u64) needs { std.Log } {
+    let shown = std.text.fmt_f64_fixed_ties_even(quality, 2)
+    let burst = l.congestion.nak_burst_count
+    if quality < 0.8 {
+        let age_ms = l.congestion.time_since_last_nak_ms(now_ms) ?? 0
+        std.Log.log(.Debug, ENHANCED_LOG,
+            "${l.label} quality degraded: $shown (NAKs: ${l.congestion.nak_count}, last: ${age_ms}ms ago, burst: $burst) base: ${base.to_i32()} → final: ${score.to_i32()}", [])
+    } else if burst > 0 {
+        std.Log.log(.Debug, ENHANCED_LOG, "${l.label} quality recovering: $shown (burst: $burst)", [])
+    }
+}

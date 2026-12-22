@@ -1,0 +1,233 @@
+/// Noticing that a link has stopped delivering, and deciding when it may carry the stream again.
+///
+/// There are two tiers. A loaded link that hears nothing at all for a moment is pulled, and returns as
+/// soon as it speaks. A loaded link whose last proof of delivery has gone stale is latched, and
+/// returns only after an unbroken run of proof. Neither affects whether the link counts as timed out.
+namespace bond
+
+priv const STALL_LOG: str = "srtla_core::connection::stall_gate"
+
+/// What made a link count as stalled.
+@derive(Copy, Eq, Show)
+pub enum StallCause { Backlog, UnprovenSends, SilencePull }
+
+/// The name used in logs.
+pub fn StallCause.name(c: StallCause) -> str {
+    match c {
+        .Backlog => "in-flight backlog"
+        .UnprovenSends => "unproven sends"
+        .SilencePull => "silence pull"
+    }
+}
+
+/// `count` smoothed round trips in whole milliseconds.
+priv fn Link.round_trips_ms(l: Link, count: u64) -> u64 {
+    l.get_smooth_rtt_ms().to_u64().saturating_mul(count)
+}
+
+/// Whether the link carries enough unanswered payload for silence to mean something: a backlog of
+/// `min_in_flight`, or enough sends without proof. An idle link has neither.
+@inline
+pub fn Link.has_stall_load(l: Link, min_in_flight: i32, now_ms: u64) -> bool {
+    l.in_flight_packets >= min_in_flight || l.unproven_sends_due(now_ms)
+}
+
+/// Whether enough payload has gone out without proof of delivery, and the oldest of it has had time to
+/// be answered. Without the second condition a burst handed to a quiet link would count at once.
+pub fn Link.unproven_sends_due(l: Link, now_ms: u64) -> bool {
+    if l.unproven_sends < STALL_MIN_UNPROVEN_SENDS { return false }
+    let round_trips_ms = l.round_trips_ms(STALL_UNPROVEN_FEEDBACK_RTT_MULT)
+    let wait_ms = std.num.max(round_trips_ms, STALL_UNPROVEN_FEEDBACK_FLOOR_MS)
+    now_ms.saturating_sub(l.first_unproven_send_ms) >= wait_ms
+}
+
+/// How old proof of delivery may get on a loaded link before the link counts as stalled: a few round
+/// trips, at least the floor, and never more than `ceiling_ms`, which also applies while the round
+/// trip is unknown.
+pub fn Link.effective_stall_stale_ms(l: Link, ceiling_ms: u64) -> u64 {
+    if l.get_smooth_rtt_ms() <= 0.0 { return ceiling_ms }
+    std.num.min(std.num.max(l.round_trips_ms(STALL_STALE_RTT_MULT), STALL_STALE_FLOOR_MS), ceiling_ms)
+}
+
+/// Whether the link is loaded and its proof of delivery is stale.
+pub fn Link.is_stalled(l: Link, now_ms: u64, min_in_flight: i32, ceiling_ms: u64) -> bool {
+    l.stall_arm(now_ms, min_in_flight, ceiling_ms) is .Some(_)
+}
+
+/// Why the link is stalled, or `.None` if it is not.
+///
+/// A link without any proof yet is not, because its first burst is still waiting for its first ACK.
+/// Sends without proof are judged on a longer window, since the only steady proof of a lightly loaded
+/// link is one keepalive echo a second.
+pub fn Link.stall_arm(l: Link, now_ms: u64, min_in_flight: i32, ceiling_ms: u64) -> Option<StallCause> {
+    if !l.connected || l.last_ack_or_rtt_sample_ms == 0 { return .None }
+    let proof_age_ms = now_ms.saturating_sub(l.last_ack_or_rtt_sample_ms)
+    let stale_ms = l.effective_stall_stale_ms(ceiling_ms)
+    if l.in_flight_packets >= min_in_flight && proof_age_ms >= stale_ms { return .Some(.Backlog) }
+    if !l.unproven_sends_due(now_ms) { return .None }
+    let unproven_ms = std.num.max(stale_ms, STALL_UNPROVEN_STALE_FLOOR_MS)
+    if proof_age_ms >= unproven_ms { .Some(.UnprovenSends) } else { .None }
+}
+
+/// Whether a silence pull has lasted until the proof of delivery went stale. A pulled link gets no
+/// payload, so its backlog drains and `stall_arm` alone would never see it again.
+priv fn Link.silence_pull_escalates(l: Link, now_ms: u64, stale_ms: u64) -> bool {
+    if !l.silence_pulled || l.last_ack_or_rtt_sample_ms == 0 { return false }
+    let unproven_ms = std.num.max(stale_ms, STALL_UNPROVEN_STALE_FLOOR_MS)
+    let wait_ms = if l.silence_pull_on_backlog { stale_ms } else { unproven_ms }
+    now_ms.saturating_sub(l.last_ack_or_rtt_sample_ms) >= wait_ms
+}
+
+/// Engages or releases the stall latch. Runs on every selection.
+///
+/// It engages at once and releases only after a run of fresh proof. A single echo, or a backlog
+/// drained by ACKs that came over healthy links, does not show that the path can deliver again.
+pub fn Link.update_stall_latch(mut l: Link, now_ms: u64, min_in_flight: i32, ceiling_ms: u64) needs { std.Log } {
+    let stale_ms = l.effective_stall_stale_ms(ceiling_ms)
+    let cause = l.stall_arm(now_ms, min_in_flight, ceiling_ms)
+    if cause is .None && l.silence_pull_escalates(now_ms, stale_ms) { cause = .Some(.SilencePull) }
+    if cause is .Some(why) {
+        if !l.stall_latched() { l.engage_stall_latch(why, now_ms, stale_ms) }
+        l.stall_recovery_since_ms = 0
+        return
+    }
+    if !l.stall_latched() { return }
+
+    if !l.has_rejoin_proof(now_ms, stale_ms) {
+        l.stall_recovery_since_ms = 0
+        return
+    }
+    if l.stall_recovery_since_ms == 0 { l.stall_recovery_since_ms = now_ms }
+    // Only the wait grows with the backoff. How gently the link is loaded again does not depend on how
+    // long it sat out.
+    let ramp_ms = stale_ms.saturating_mul(STALL_REJOIN_DWELL_MULT)
+    let dwell_ms = ramp_ms.saturating_mul(std.num.max(l.stall_rejoin_backoff, 1).to_u64())
+    if now_ms.saturating_sub(l.stall_recovery_since_ms) < dwell_ms { return }
+    if std.Log.enabled(.Debug, STALL_LOG) {
+        std.Log.log(
+            .Debug,
+            STALL_LOG,
+            "${l.label}: stall latch released after sustained proof (${dwell_ms}ms dwell), ramping share back over ${ramp_ms}ms",
+        )
+    }
+    l.stall_latched_since_ms = 0
+    l.stall_recovery_since_ms = 0
+    l.stall_released_at_ms = now_ms
+    l.arm_rejoin_ramp(now_ms, ramp_ms, true)
+}
+
+/// Latches the link, and settles how long it has to wait this time by how long its last rejoin held.
+priv fn Link.engage_stall_latch(mut l: Link, cause: StallCause, now_ms: u64, stale_ms: u64) needs { std.Log } {
+    l.stall_rejoin_backoff = stall_rejoin_backoff_next(
+        l.stall_rejoin_backoff,
+        l.stall_released_at_ms,
+        now_ms.saturating_sub(l.stall_released_at_ms),
+        stale_ms.saturating_mul(STALL_REJOIN_PROBATION_MULT),
+    )
+    if std.Log.enabled(.Debug, STALL_LOG) {
+        let proof_age_ms = now_ms.saturating_sub(l.last_ack_or_rtt_sample_ms)
+        std.Log.log(
+            .Debug,
+            STALL_LOG,
+            "${l.label}: stall latch engaged (${cause.name()}: ${l.in_flight_packets} in flight, ${l.unproven_sends} unproven sends, proof $proof_age_ms ms old), rejoin dwell now ${l.stall_rejoin_backoff}x",
+        )
+    }
+    l.stall_latched_since_ms = now_ms
+    l.stall_gate_events += 1
+}
+
+/// Whether the link has proof of delivery that is both recent and fast enough to be worth anything.
+priv fn Link.has_rejoin_proof(l: Link, now_ms: u64, stale_ms: u64) -> bool {
+    let window_ms = std.num.max(stale_ms, STALL_REJOIN_PROOF_FLOOR_MS)
+    l.last_ack_or_rtt_sample_ms != 0
+        && now_ms.saturating_sub(l.last_ack_or_rtt_sample_ms) < window_ms
+        && delivery_proof_is_timely(l.rtt.rejoin_rtt_ms(), l.delay_budget_ms)
+}
+
+/// How long a loaded link may hear nothing before it is pulled: two round trips, at least the floor,
+/// and never longer than the staleness window, where the latch takes over.
+pub fn Link.silence_pull_window_ms(l: Link, ceiling_ms: u64) -> u64 {
+    let window_ms = std.num.max(l.round_trips_ms(SILENCE_PULL_RTT_MULT), SILENCE_PULL_FLOOR_MS)
+    std.num.min(window_ms, l.effective_stall_stale_ms(ceiling_ms))
+}
+
+/// Whether the link is loaded and has heard nothing for its silence window. ACKs arrive all the time
+/// under load, so that is never normal.
+pub fn Link.is_briefly_silent(l: Link, now_ms: u64, min_in_flight: i32, ceiling_ms: u64) -> bool {
+    if !l.connected || !l.has_stall_load(min_in_flight, now_ms) { return false }
+    let .Some(heard_ms) = l.last_received else { return false }
+    now_ms.saturating_sub(heard_ms) >= l.silence_pull_window_ms(ceiling_ms)
+}
+
+/// Pulls a silent link, or lets it go once it has spoken.
+///
+/// A drained backlog does not release it. ACKs over healthy links drain it within a round trip, and
+/// the link would then be filled and pulled again and again while it is still silent.
+pub fn Link.update_silence_pull(mut l: Link, now_ms: u64, min_in_flight: i32, ceiling_ms: u64) needs { std.Log } {
+    if l.is_briefly_silent(now_ms, min_in_flight, ceiling_ms) {
+        if l.silence_pulled { return }
+        l.silence_pulled = true
+        l.silence_pulls += 1
+        l.silence_pull_on_backlog = l.in_flight_packets >= min_in_flight
+        if std.Log.enabled(.Debug, STALL_LOG) {
+            let cause: StallCause = if l.silence_pull_on_backlog { .Backlog } else { .UnprovenSends }
+            std.Log.log(
+                .Debug,
+                STALL_LOG,
+                "${l.label}: silence pull engaged (${cause.name()}: ${l.in_flight_packets} in flight, ${l.unproven_sends} unproven sends)",
+            )
+        }
+        return
+    }
+    if !l.silence_pulled { return }
+    let spoke = match l.last_received {
+        .Some(heard_ms) => now_ms.saturating_sub(heard_ms) < l.silence_pull_window_ms(ceiling_ms)
+        .None => false
+    }
+    if spoke || !l.connected { l.silence_pulled = false }
+}
+
+/// Copies the settings a link keeps and updates its pull and latch. Returns whether the link is a
+/// healthy carrier, which is always false while the stall guard is off.
+pub fn Link.refresh_stall_state(mut l: Link, now_ms: u64, settings: Settings) -> bool needs { std.Log } {
+    l.conn_timeout_ms = settings.conn_timeout_ms
+    l.delay_budget_ms = settings.negotiated_latency_ms
+    if !settings.stall_deselect {
+        l.stall_gated = false
+        l.silence_pulled = false
+        l.clear_stall_latch()
+        return false
+    }
+    // The latch reads the pull, so the pull goes first.
+    l.update_silence_pull(now_ms, settings.stall_min_in_flight, settings.stall_ack_stale_ms)
+    l.update_stall_latch(now_ms, settings.stall_min_in_flight, settings.stall_ack_stale_ms)
+    !l.is_timed_out(now_ms) && l.is_schedulable() && !l.stall_latched() && !l.silence_pulled
+}
+
+/// Holds a stalled link out, but only while another link can carry.
+@inline
+pub fn Link.apply_stall_gate_decision(mut l: Link, any_healthy: bool) {
+    l.stall_gated = any_healthy && (l.stall_latched() || l.silence_pulled)
+}
+
+@inline
+pub fn Link.stall_latched(l: Link) -> bool { l.stall_latched_since_ms != 0 }
+
+/// Removes every trace of the stall guard after it was switched off, including a ramp it started. The
+/// count of events stays, and so do ramps that the quality gates started.
+pub fn Link.clear_stall_latch(mut l: Link) {
+    l.stall_latched_since_ms = 0
+    l.stall_recovery_since_ms = 0
+    l.stall_released_at_ms = 0
+    l.stall_rejoin_backoff = 0
+    if l.stall_rejoin_ramp_from_stall_gate { l.clear_rejoin_ramp() }
+}
+
+/// Counts one routed packet, and returns whether a copy of it is due as a probe.
+@inline
+pub fn Link.stall_probe_due(mut l: Link) -> bool {
+    l.stall_probe_counter += 1
+    if l.stall_probe_counter < STALL_PROBE_ONE_IN_N { return false }
+    l.stall_probe_counter = 0
+    true
+}

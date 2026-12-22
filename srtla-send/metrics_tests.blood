@@ -1,0 +1,117 @@
+namespace srtla_send
+
+test "the text has one sample per link and metric, in a fixed order" {
+    let window = bond.CriticalWindow { windows_received: 3, malformed_datagrams: 1, clamped_windows: 2 }
+    assert metrics_text(unregistered_stats(), .Enhanced, window) == """
+        # HELP srtla_send_link_up 1 if the link is connected and not timed out
+        # TYPE srtla_send_link_up gauge
+        srtla_send_link_up{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_rtt_ms smoothed RTT
+        # TYPE srtla_send_link_rtt_ms gauge
+        srtla_send_link_rtt_ms{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_rtt_min_ms dual-window minimum RTT baseline
+        # TYPE srtla_send_link_rtt_min_ms gauge
+        srtla_send_link_rtt_min_ms{ip="127.0.0.1"} 200
+        # HELP srtla_send_link_rtt_velocity Kalman RTT velocity, ms/sample (positive = rising)
+        # TYPE srtla_send_link_rtt_velocity gauge
+        srtla_send_link_rtt_velocity{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_window congestion window size (packets)
+        # TYPE srtla_send_link_window gauge
+        srtla_send_link_window{ip="127.0.0.1"} 20000
+        # HELP srtla_send_link_in_flight packets sent but not yet ACKed
+        # TYPE srtla_send_link_in_flight gauge
+        srtla_send_link_in_flight{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_nak_total cumulative NAK count
+        # TYPE srtla_send_link_nak_total counter
+        srtla_send_link_nak_total{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_bitrate_bytes_per_second measured send rate, bytes/sec
+        # TYPE srtla_send_link_bitrate_bytes_per_second gauge
+        srtla_send_link_bitrate_bytes_per_second{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_quality_multiplier scheduler quality multiplier in [0.35, 1.1]
+        # TYPE srtla_send_link_quality_multiplier gauge
+        srtla_send_link_quality_multiplier{ip="127.0.0.1"} 1.1
+        # HELP srtla_send_link_stall_gated link is stall-gated out of the payload rotation (0/1)
+        # TYPE srtla_send_link_stall_gated gauge
+        srtla_send_link_stall_gated{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_data_packets_queued_total SRT DATA datagrams queued on the link
+        # TYPE srtla_send_link_data_packets_queued_total counter
+        srtla_send_link_data_packets_queued_total{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_srtla_ack_entries_total SRTLA ACK sequence entries that arrived on the link
+        # TYPE srtla_send_link_srtla_ack_entries_total counter
+        srtla_send_link_srtla_ack_entries_total{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_stall_gate_events cumulative stall-latch engagements
+        # TYPE srtla_send_link_stall_gate_events counter
+        srtla_send_link_stall_gate_events{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_sole_carrier link is the elected sole carrier while every link is quality gated (0/1)
+        # TYPE srtla_send_link_sole_carrier gauge
+        srtla_send_link_sole_carrier{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_sole_carrier_elections cumulative sole-carrier handovers taken from another link
+        # TYPE srtla_send_link_sole_carrier_elections counter
+        srtla_send_link_sole_carrier_elections{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_silence_pulls cumulative fast silence-pull engagements
+        # TYPE srtla_send_link_silence_pulls counter
+        srtla_send_link_silence_pulls{ip="127.0.0.1"} 0
+        # HELP srtla_send_link_weight operator link weight from the ips file, normalised so the lowest link is 1 (classic mode only)
+        # TYPE srtla_send_link_weight gauge
+        srtla_send_link_weight{ip="127.0.0.1"} 1
+        # HELP srtla_send_active_links links currently connected and live
+        # TYPE srtla_send_active_links gauge
+        srtla_send_active_links 0
+        # HELP srtla_send_total_links configured link count
+        # TYPE srtla_send_total_links gauge
+        srtla_send_total_links 1
+        # HELP srtla_send_total_window summed window across active links
+        # TYPE srtla_send_total_window gauge
+        srtla_send_total_window 0
+        # HELP srtla_send_total_in_flight summed in-flight across active links
+        # TYPE srtla_send_total_in_flight gauge
+        srtla_send_total_in_flight 0
+        # HELP srtla_send_mode scheduling mode (0=classic,1=enhanced)
+        # TYPE srtla_send_mode gauge
+        srtla_send_mode 1
+        # HELP srtla_send_critical_windows_total total keyframe-priority datagrams applied
+        # TYPE srtla_send_critical_windows_total counter
+        srtla_send_critical_windows_total 3
+        # HELP srtla_send_critical_malformed_datagrams_total malformed priority-sidecar datagrams
+        # TYPE srtla_send_critical_malformed_datagrams_total counter
+        srtla_send_critical_malformed_datagrams_total 1
+        # HELP srtla_send_critical_clamped_windows_total priority-sidecar windows capped at the maximum length
+        # TYPE srtla_send_critical_clamped_windows_total counter
+        srtla_send_critical_clamped_windows_total 2
+
+        """
+}
+
+test "every metric of a link shows its own measurement" {
+    let stats = unregistered_stats()
+    stats.links[0] = busy_link(stats.links[0])
+    let text = metrics_text(stats, .Classic, bond.CriticalWindow {})
+    let samples = [
+        "link_up 1", "link_rtt_ms 81", "link_rtt_min_ms 40.5", "link_rtt_velocity -0.00000025", "link_window 7000"
+        "link_in_flight 9", "link_nak_total 3", "link_bitrate_bytes_per_second 312500", "link_quality_multiplier 0.35"
+        "link_stall_gated 1", "link_data_packets_queued_total 1001", "link_srtla_ack_entries_total 990"
+        "link_stall_gate_events 4", "link_sole_carrier 1", "link_sole_carrier_elections 5", "link_silence_pulls 6"
+        "link_weight 2", "active_links 1", "total_links 1", "total_window 7000", "total_in_flight 9", "mode 0"
+    ]
+    for sample in samples {
+        assert text.replace("{ip=\"127.0.0.1\"}", "").contains("\nsrtla_send_$sample\n")
+    }
+}
+
+test "numbers are written out in full, however small or large" {
+    let cases: [(f64, str)] = [
+        (200.0, "200")
+        (0.0, "0")
+        (-0.0, "-0")
+        (1.1, "1.1")
+        (-0.25, "-0.25")
+        (0.00001, "0.00001")
+        (1.5e-7, "0.00000015")
+        (-3e-9, "-0.000000003")
+        (1e16, "10000000000000000")
+        (1.2345e20, "123450000000000000000")
+        (std.f64.INFINITY, "inf")
+        (std.f64.NAN, "NaN")
+    ]
+    for (x, text) in cases { assert metric_f64(x) == text }
+}

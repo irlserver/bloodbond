@@ -1,0 +1,152 @@
+/// The parts of SRT a bonding proxy has to read. The payload stays opaque.
+namespace wire
+
+/// Set on a loss list word that opens a range, and clear on every plain sequence number.
+priv const NAK_RANGE_FLAG: u32 = 0x8000_0000
+/// The 31 bits an SRT sequence number uses.
+priv const SEQ_BITS: u32 = 0x7fff_ffff
+/// Most sequence numbers one NAK expands to. Each one becomes a retransmission, and two words can
+/// ask for two billion of them, so the list is cut here. A receiver that still misses the rest
+/// reports it again.
+pub const NAK_MAX_IDS: u64 = 1000
+
+priv const RETRANSMIT_BIT: u8 = 0x04
+
+priv const HS_VERSION_5: u32 = 5
+priv const HS_CONCLUSION: u32 = 0xffff_ffff
+priv const HS_INDUCTION: u32 = 1
+priv const HS_FLAG_HSREQ: u32 = 1
+priv const HS_CMD_HSREQ: u32 = 1
+priv const HS_CMD_HSRSP: u32 = 2
+priv const HS_OPT_TSBPDSND: u32 = 1
+priv const HS_OPT_TSBPDRCV: u32 = 2
+
+/// The big-endian word at `at`, or `.None` when it runs past the packet.
+priv fn be16(packet: [u8], at: u64) -> Option<u16> {
+    if packet.len() < at + 2 { return .None }
+    .Some(packet[at].to_u16() << 8 | packet[at + 1].to_u16())
+}
+
+priv fn be32(packet: [u8], at: u64) -> Option<u32> {
+    if packet.len() < at + 4 { return .None }
+    .Some(packet[at].to_u32() << 24 | packet[at + 1].to_u32() << 16 | packet[at + 2].to_u32() << 8 | packet[at + 3].to_u32())
+}
+
+/// The first two bytes, which name every SRT and SRTLA control packet.
+@inline
+pub fn packet_type(packet: [u8]) -> Option<u16> {
+    be16(packet, 0)
+}
+
+/// The sequence number of an SRT data packet, or `.None` for a control packet.
+@inline
+pub fn data_sequence(packet: [u8]) -> Option<u32> {
+    let .Some(word) = be32(packet, 0) else { return .None }
+    if word & NAK_RANGE_FLAG == 0 { .Some(word) } else { .None }
+}
+
+/// Whether the packet is SRT data its sender marked as a retransmission.
+@inline
+pub fn is_retransmit(packet: [u8]) -> bool {
+    packet.len() >= 8 && packet[0] & 0x80 == 0 && packet[4] & RETRANSMIT_BIT != 0
+}
+
+/// Marks a copy of an SRT data packet as a retransmission, and leaves anything else alone.
+///
+/// Duplicate probes carry this mark. A receiver patched for SRTLA measures how far links reorder
+/// each other from packets without it and delays its loss reports to match, so an unmarked probe
+/// from a slow link would slow recovery on the healthy ones. The bit is outside the AES-GCM tag, so
+/// setting it on an encrypted packet is safe.
+@inline
+pub fn mark_retransmit(mut packet: [u8]) {
+    if packet.len() >= 8 && packet[0] & 0x80 == 0 {
+        packet[4] = packet[4] | RETRANSMIT_BIT
+    }
+}
+
+/// The acknowledgement field of an SRT ACK: one past the last sequence number received.
+pub fn parse_srt_ack(packet: [u8]) -> Option<u32> {
+    if packet_type(packet) != Option.Some(SRT_ACK) { return .None }
+    be32(packet, SRT_CONTROL_HEADER_LEN)
+}
+
+/// The lost sequence numbers an SRT NAK reports, at most `NAK_MAX_IDS` of them.
+///
+/// The list starts after the whole 16-byte control header, unlike an SRTLA ACK's, which starts at
+/// byte 4. A word with its top bit set opens an inclusive range that the next word closes. A range
+/// whose end has the top bit set or sorts before its start is corrupt or hostile and yields nothing.
+pub fn parse_srt_nak(packet: [u8]) -> Vec<u32> {
+    let lost: Vec<u32> = []
+    if packet_type(packet) != Option.Some(SRT_NAK) { return lost }
+    let at = SRT_CONTROL_HEADER_LEN
+    while be32(packet, at) is .Some(word) {
+        at += 4
+        if word & NAK_RANGE_FLAG == 0 {
+            lost.push(word)
+            continue
+        }
+        let .Some(last) = be32(packet, at) else { break }
+        at += 4
+        let first = word & SEQ_BITS
+        if last & NAK_RANGE_FLAG != 0 || last < first { continue }
+        for id in first..=last {
+            if lost.len() >= NAK_MAX_IDS { break }
+            lost.push(id)
+        }
+    }
+    lost
+}
+
+/// The delays an SRT handshake declares, in milliseconds. A delay is `.None` when the peer left its
+/// flag clear, which makes the bits meaningless rather than zero.
+@derive(Copy, Eq, Show)
+pub struct HandshakeLatency {
+    /// Whether this is the responder's answer. Only the answer holds negotiated values.
+    pub is_response: bool
+    /// How long the sender of this block holds a packet before it delivers it.
+    pub receive_ms: Option<u16>
+    /// How long the sender of this block expects its peer to hold one.
+    pub send_ms: Option<u16>
+}
+
+/// The delays declared by an SRT version 5 conclusion handshake.
+///
+/// Every handshake crosses this proxy in the clear, and the far end's answer says exactly how late
+/// a packet may arrive. Nothing else on the wire does. Extension blocks may come in any order, and
+/// an induction packet, a rejection or a truncated packet yields `.None`.
+pub fn parse_handshake_latency(packet: [u8]) -> Option<HandshakeLatency> {
+    let .Some(kind) = handshake_kind(packet) else { return .None }
+    let body = packet[SRT_CONTROL_HEADER_LEN..]
+    if kind != HS_CONCLUSION || be32(body, 0)? != HS_VERSION_5 { return .None }
+    if be32(body, 4)? & HS_FLAG_HSREQ == 0 { return .None }
+    let at = SRT_HANDSHAKE_CIF_LEN
+    while be32(body, at) is .Some(spec) {
+        let command = spec >> 16
+        let block_len = (spec & 0xffff).to_u64() * 4
+        at += 4
+        if body.len() - at < block_len { return .None }
+        if command == HS_CMD_HSREQ || command == HS_CMD_HSRSP {
+            if block_len < 12 { return .None }
+            let flags = be32(body, at + 4)?
+            let receive_ms: Option<u16> = if flags & HS_OPT_TSBPDRCV != 0 { be16(body, at + 8) } else { .None }
+            let send_ms: Option<u16> = if flags & HS_OPT_TSBPDSND != 0 { be16(body, at + 10) } else { .None }
+            return .Some(HandshakeLatency { is_response: command == HS_CMD_HSRSP, receive_ms, send_ms })
+        }
+        at += block_len
+    }
+    .None
+}
+
+/// The first sequence number of a new SRT session, when the packet is the caller's induction
+/// handshake that opens it. A version 5 caller still sends its induction as version 4.
+pub fn parse_session_start(packet: [u8]) -> Option<u32> {
+    if handshake_kind(packet)? != HS_INDUCTION { return .None }
+    .Some(be32(packet, SRT_CONTROL_HEADER_LEN + 8)? & SEQ_BITS)
+}
+
+/// The request type of an SRT handshake that is long enough to hold one.
+priv fn handshake_kind(packet: [u8]) -> Option<u32> {
+    if packet_type(packet) != Option.Some(SRT_HANDSHAKE) { return .None }
+    if packet.len() < SRT_CONTROL_HEADER_LEN + SRT_HANDSHAKE_CIF_LEN { return .None }
+    be32(packet, SRT_CONTROL_HEADER_LEN + 20)
+}

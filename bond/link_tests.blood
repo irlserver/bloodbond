@@ -1,0 +1,123 @@
+namespace bond
+
+/// What a link writes to the log over an eventful life.
+fn log_an_eventful_life() needs { std.Log } {
+    let l = test_link(100_000)
+    l.label = "wwan0"
+    l.window = 3_050
+    l.register_packet(5, 100_000)
+    let _ = l.handle_nak(5, true, 100_020)
+    l.window = 2_050
+    for seq in 6..11i32 {
+        l.register_packet(seq, 100_100)
+        let _ = l.handle_nak(seq, true, 100_100 + seq.to_u64())
+    }
+    l.congestion.last_nak_time_ms = 101_000
+    l.register_packet(12, 105_000)
+    let _ = l.handle_nak(12, true, 105_000)
+    let echo = l.keepalive_packet(105_000)
+    l.handle_keepalive_echo(echo, 105_040)
+    l.window = 11_950
+    l.rtt.kalman_rtt.velocity = 2.345
+    l.perform_window_recovery(115_500)
+    let packet = b"\x00\x00\x00\x00\x00\x00\x00\x00"
+    for seq in 20..60i32 { let _ = l.queue_data_packet(packet, .Some(seq.to_u32()), 115_500) }
+    l.recycle_batch(l.take_batch(115_500))
+    let _ = l.handle_srtla_ack_specific(20, true, 115_600)
+    l.last_received = .Some(115_600)
+    let settings = Settings {}
+    let _ = l.refresh_stall_state(116_700, settings)
+    l.last_received = .Some(116_800)
+    l.last_ack_or_rtt_sample_ms = 116_800
+    l.in_flight_packets = 0
+    let _ = l.refresh_stall_state(116_900, settings)
+    l.last_ack_or_rtt_sample_ms = 118_800
+    let _ = l.refresh_stall_state(118_900, settings)
+    l.set_sole_carrier(true, true, false, 119_000, 2_000)
+    l.loss_degraded = true
+    l.update_phase(119_000)
+    l.loss_degraded = false
+    l.quality_cache.multiplier = 0.875
+    l.congestion.nak_burst_count = 0
+    l.update_phase(119_000)
+    let _ = l.try_begin_reconnect(130_000)
+    l.on_registered(130_100)
+    l.record_rtt_probe()
+    l.record_rtt_probe()
+    l.on_registered(131_000)
+    l.update_phase(136_000)
+    l.reconnection = Reconnection {}
+    let _ = l.try_begin_reconnect(137_000)
+}
+
+test "the log says what happens to a link" {
+    let got = provide { LogLinesKept } {
+        log_an_eventful_life()
+        LogLines.take_lines()
+    }
+    let base = "srtla_core::connection"
+    let want = [
+        "warn $base::congestion: wwan0: NAK reduced window 3050 → 2950 (seq=5, total_naks=1)"
+        "warn $base::congestion: wwan0: NAK reduced window 2050 → 1950 (seq=6, total_naks=2 [BURST: 2 NAKs])"
+        "warn $base::congestion: wwan0: Enabling FAST RECOVERY MODE - window 1950"
+        "warn $base::congestion: wwan0: NAK reduced window 1950 → 1850 (seq=7, total_naks=3 [BURST: 3 NAKs])"
+        "warn $base::congestion: wwan0: NAK reduced window 1850 → 1750 (seq=8, total_naks=4 [BURST: 4 NAKs])"
+        "warn $base::congestion: wwan0: NAK reduced window 1750 → 1650 (seq=9, total_naks=5 [BURST: 5 NAKs])"
+        "warn $base::congestion: wwan0: NAK reduced window 1650 → 1550 (seq=10, total_naks=6 [BURST: 6 NAKs])"
+        "warn $base::congestion: wwan0: NAK burst ended - 6 NAKs in 4980ms"
+        "warn $base::congestion: wwan0: NAK reduced window 1550 → 1450 (seq=12, total_naks=7)"
+        "debug $base::rtt: wwan0: RTT from keepalive: 40ms (kalman: 40.0ms, velocity: 0.00ms/sample, jitter: 0.0ms)"
+        "debug $base::congestion::enhanced: wwan0: RTT velocity 2.35 ms/sample > threshold, halving recovery rate"
+        "debug $base::congestion::enhanced: wwan0: Time-based window recovery 11950 → 12010 (last NAK: 10.5s, fast_mode=true, vel=2.35ms/sample)"
+        "debug $base::congestion::enhanced: wwan0: Disabling FAST RECOVERY MODE after time-based recovery (window=12010)"
+        "debug $base::batch_send: Batch drain: 40 packets ready to send"
+        "debug $base::congestion::classic: wwan0: SRTLA ACK specific increased window 12010 → 12039 (seq=20, in_flight=39) [CLASSIC]"
+        "debug $base::stall_gate: wwan0: silence pull engaged (in-flight backlog: 39 in flight, 0 unproven sends)"
+        "debug $base::stall_gate: wwan0: stall latch engaged (in-flight backlog: 39 in flight, 0 unproven sends, proof 1100 ms old), rejoin dwell now 1x"
+        "debug $base::stall_gate: wwan0: stall latch released after sustained proof (2000ms dwell), ramping share back over 2000ms"
+        "debug $base::stall_gate: wwan0: elected sole carrier (every link is quality gated)"
+        "debug $base: wwan0: Live -> Degraded (quality=1.00, nak_burst=0, loss_degraded=true)"
+        "debug $base: wwan0: Degraded -> Live (quality=0.88)"
+        "info $base::reconnection: wwan0: Reconnect attempt #1, next attempt in 1s"
+        "debug $base: wwan0: clearing pre-registration state (39 in-flight, 7 NAKs)"
+        "info $base::reconnection: wwan0: Reconnection successful, resetting retry pacing"
+        "debug $base: wwan0: warming complete, transitioning to Live"
+        "debug $base: wwan0: warming timeout (5000ms), auto-promoting to Live"
+        "debug $base::reconnection: wwan0: Initial registration retry scheduled (next attempt in ~1s)"
+    ]
+    for i in 0..std.num.min(got.len(), want.len()) { assert got[i] == want[i] }
+    assert got.len() == want.len()
+}
+
+test "a new link waits for registration" {
+    let l = Link.new(7, "a", .V4(std.sys.Ipv4Addr.LOCALHOST), 1_000_000, 3)
+    assert !l.connected && l.phase == Phase.Registering && !l.is_schedulable() && l.get_score() == -1
+    assert l.window == 20_000 && l.srtla_ack_epoch == 3 && l.phase.weight() == 0.0
+    assert !l.is_timed_out(1_004_999) && l.is_timed_out(1_005_000)
+}
+
+test "phases have names and weights" {
+    let warming: Phase = .Warming { rtt_probes: 1, entered_ms: 5 }
+    assert warming.text() == "warming(1)" && Phase.Registering.text() == "registering"
+    assert Phase.Live.text() == "live" && Phase.Degraded.text() == "degraded"
+    assert warming.weight() == 0.8 && Phase.Live.weight() == 1.0 && Phase.Degraded.weight() == 1.0
+}
+
+test "quality is computed at most every 50 ms" {
+    let l = test_link(1_000_000)
+    assert l.cached_quality_multiplier(1_000_000) { _, _ => 0.5 } == 0.5
+    assert l.cached_quality_multiplier(1_000_049) { _, _ => 0.7 } == 0.5
+    assert l.cached_quality_multiplier(1_000_050) { link, now => if link.connected && now == 1_000_050 { 0.7 } else { 0.0 } } == 0.7
+}
+
+test "telemetry reports a link as it is" {
+    let l = test_link(1_000_000)
+    l.rtt.update_estimate(50, 1_000_000)
+    l.in_flight_packets = 4
+    l.congestion.last_nak_time_ms = 999_900
+    let t = l.telemetry(1_000_100)
+    assert t.rtt_ms == 50.0 && t.rtt_min_ms == 50.0 && t.base_score == 4_000 && t.rtt_stable
+    assert t.time_since_last_nak_ms == Option.Some(200) && t.last_srtla_ack_age_ms is .None
+    assert t.connection_established_ms == 1_000_000 && t.last_received_ms == Option.Some(1_000_000)
+    assert t.batch_regime == Regime.Normal && !t.stall_latched
+}

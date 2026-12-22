@@ -1,0 +1,82 @@
+/// Sending the packets that must arrive over the best link.
+///
+/// An encoder that is about to emit a keyframe opens a short critical window over a UDP socket of its
+/// own. That path runs through the same network stack as the media, so the hint is ordered closely
+/// against the packets it is about. While the window is open, and for every retransmission, the
+/// scheduler prefers the link with the best quality.
+namespace bond
+
+/// First byte of a request to open a critical window.
+pub const PROTO_MAGIC: u8 = 0xc1
+/// Bytes in such a request: the magic, then the window in milliseconds as a big-endian `u32`.
+pub const DATAGRAM_LEN: u64 = 5
+/// Longest window one request can open. Keyframes need 30 to 80 ms. The deadline only moves forward,
+/// so without a cap one length written in the wrong byte order would pin the stream to a single link
+/// until the process restarts.
+pub const MAX_WINDOW_MS: u64 = 2_000
+
+/// Until when packets are critical, and what the listener has received.
+@derive(Copy, Show)
+pub struct CriticalWindow {
+    pub deadline_ms: u64 = 0
+    pub windows_received: u64 = 0
+    /// Datagrams that were not a request. Counted so that a client nobody understands is visible.
+    pub malformed_datagrams: u64 = 0
+    /// Windows cut to `MAX_WINDOW_MS`, which usually means an encoder writes the length little endian.
+    pub clamped_windows: u64 = 0
+}
+
+/// Opens a window of `window_ms` from `now_ms`, and returns whether it had to be cut short.
+pub fn CriticalWindow.open_window(mut w: CriticalWindow, now_ms: u64, window_ms: u64) -> bool {
+    let clamped = window_ms > MAX_WINDOW_MS
+    if clamped { w.clamped_windows += 1 }
+    w.extend_to(now_ms.saturating_add(std.num.min(window_ms, MAX_WINDOW_MS)))
+    clamped
+}
+
+/// Moves the deadline forward to `deadline_ms`. An earlier one never shortens the open window.
+pub fn CriticalWindow.extend_to(mut w: CriticalWindow, deadline_ms: u64) {
+    w.deadline_ms = std.num.max(w.deadline_ms, deadline_ms)
+    w.windows_received += 1
+}
+
+@inline
+pub fn CriticalWindow.is_critical_now(w: CriticalWindow, now_ms: u64) -> bool { w.deadline_ms > now_ms }
+
+pub fn CriticalWindow.record_malformed(mut w: CriticalWindow) { w.malformed_datagrams += 1 }
+
+/// The link with the best quality for a packet that must arrive, or `.None` to leave the choice to
+/// the scheduler.
+///
+/// Links held out of the rotation are skipped, however good they look. They carry nothing that could
+/// draw a loss report, so their quality recovers to perfect while the link doing the work absorbs
+/// every report, and they would win here every time. Links over their in-flight cap are skipped
+/// because selection stops refreshing their quality.
+///
+/// When two or more links tie there is no best path, only a lowest index, so the scheduler decides.
+pub fn select_best_quality_idx(links: [Link], now_ms: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_quality = 0.0
+    let eligible: u64 = 0
+    let all_equal = true
+    for i in 0..links.len() {
+        let l = links[i]
+        if !l.is_eligible_for_priority_override(now_ms) || in_flight_cap_exceeded(l) { continue }
+        let quality = l.quality_cache.multiplier
+        if eligible > 0 && quality != best_quality { all_equal = false }
+        if eligible == 0 || quality > best_quality {
+            best = .Some(i)
+            best_quality = quality
+        }
+        eligible += 1
+    }
+    if eligible > 1 && all_equal { .None } else { best }
+}
+
+/// `select_best_quality_idx`, but only while selection scores quality.
+///
+/// Without scoring the multipliers are defaults, or frozen at what they were when scoring stopped.
+/// Ranking by them would pin every critical packet to one link.
+pub fn select_best_path_override_idx(links: [Link], now_ms: u64, quality_active: bool) -> Option<u64> {
+    if quality_active { select_best_quality_idx(links, now_ms) } else { .None }
+}

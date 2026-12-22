@@ -1,0 +1,268 @@
+namespace bond
+
+/// A controller that has measured `rtt_ms` and seen its link deliver `bps`, at time 0.
+fn cc_seeded(rtt_ms: f64, bps: u64) -> LinkCongestionState {
+    let c = LinkCongestionState.new()
+    c.record_rtt(rtt_ms, 0)
+    c.tick(bps, 0)
+    c
+}
+
+/// One tick, a second after the last, at a flat 50 ms round trip.
+fn cc_second(mut c: LinkCongestionState, second: u64, delivered_bps: u64, loss_pm: u32) {
+    c.record_rtt(50.0, second * 1_000)
+    c.record_loss(1_000, loss_pm, second * 1_000)
+    c.tick(delivered_bps, second * 1_000)
+}
+
+/// Seconds during which the link delivers what its target allows, up to 2 Mbit/s, and loses a tenth
+/// of it whatever the target is.
+fn cc_wire_loss(mut c: LinkCongestionState, from: u64, to: u64) {
+    for second in from..=to { cc_second(mut c, second, std.num.min(c.target_bps, 2_000_000), 100) }
+}
+
+test "without a round trip the target stays at its floor" {
+    let c = LinkCongestionState.new()
+    c.tick(0, 0)
+    assert c.state == .Bootstrap && c.target_bps == CC_MIN_TARGET_BPS
+}
+
+test "a stable link climbs" {
+    let c = LinkCongestionState.new()
+    c.record_rtt(50.0, 1_000)
+    c.tick(2_000_000, 1_000)
+    assert c.state == .Climbing
+    let first = c.target_bps
+    assert first == 2_120_000
+    c.tick(2_000_000, 1_100)
+    assert c.target_bps >= first
+}
+
+test "a growing round trip holds the target" {
+    let c = cc_seeded(20.0, 2_000_000)
+    for i in 1..=10u64 {
+        c.record_rtt(35.0, i * 600)
+        c.tick(2_000_000, i * 600)
+    }
+    assert c.state == .Holding
+}
+
+test "a starved link is not cut for loss it did not cause" {
+    let c = cc_seeded(50.0, 3_000_000)
+    let seeded = c.target_bps
+    assert seeded >= 3_000_000
+    for second in 1..=30u64 { cc_second(mut c, second, 50_000, 50) }
+    assert c.state != .BackingOff && c.target_bps >= seeded
+}
+
+test "cutting stops when it does not move the loss" {
+    let c = cc_seeded(50.0, 2_000_000)
+    cc_wire_loss(mut c, 1, 25)
+    assert c.loss_uncongestive && c.state != .BackingOff
+    assert c.target_bps > 1_000_000
+}
+
+test "real congestion brings the target down to capacity" {
+    let capacity: u64 = 1_500_000
+    let c = cc_seeded(50.0, 3_000_000)
+    for second in 1..=25u64 {
+        let offered = c.target_bps
+        let delivered = std.num.min(offered, capacity)
+        cc_second(mut c, second, delivered, ((offered - delivered) * 1_000 / offered).to_u32())
+    }
+    assert !c.loss_uncongestive
+    assert c.target_bps > capacity / 2 && c.target_bps < capacity * 2
+}
+
+test "a growing round trip does not reopen the loss path" {
+    let c = cc_seeded(50.0, 2_000_000)
+    cc_wire_loss(mut c, 1, 10)
+    assert c.loss_uncongestive
+    for i in 11..=20u64 {
+        c.record_rtt(120.0, i * 1_000)
+        c.record_loss(1_000, 100, i * 1_000)
+        c.tick(std.num.min(c.target_bps, 2_000_000), i * 1_000)
+    }
+    assert c.loss_uncongestive && c.state != .BackingOff
+}
+
+test "the verdict that loss is not ours expires" {
+    let c = cc_seeded(50.0, 2_000_000)
+    cc_wire_loss(mut c, 1, 10)
+    assert c.loss_uncongestive
+    let released = false
+    for second in 11..=12 + CC_UNCONGESTIVE_RETEST_TICKS.to_u64() {
+        cc_wire_loss(mut c, second, second)
+        if !c.loss_uncongestive { released = true }
+    }
+    assert released
+}
+
+test "the target never drops below what the link delivers" {
+    let c = cc_seeded(50.0, 1_000_000)
+    for second in 1..=30u64 { cc_second(mut c, second, 4_000_000, 20) }
+    assert c.target_bps >= 4_000_000
+}
+
+test "a clean window ends the verdict" {
+    let c = cc_seeded(50.0, 2_000_000)
+    cc_wire_loss(mut c, 1, 10)
+    assert c.loss_uncongestive
+    for second in 11..=14u64 { cc_second(mut c, second, 2_000_000, 0) }
+    assert !c.loss_uncongestive && c.state == .Climbing
+}
+
+test "loss on a busy link cuts the target" {
+    let c = cc_seeded(50.0, 2_000_000)
+    let before = c.target_bps
+    c.record_loss(1_000, 100, 100)
+    c.tick(2_000_000, 100)
+    assert c.state == .BackingOff && c.target_bps < before
+}
+
+test "a target cut to its floor climbs from there" {
+    let c = cc_seeded(50.0, 2_000_000)
+    assert c.seeded
+    c.target_bps = CC_MIN_TARGET_BPS
+    c.record_rtt(50.0, 1_000)
+    c.tick(60_000, 1_000)
+    assert c.target_bps < CC_INITIAL_TARGET_BPS
+}
+
+test "losing the round trip starts over" {
+    let c = cc_seeded(50.0, 2_000_000)
+    c.rtt_ewma_ms = 0.0
+    c.tick(0, 1_000)
+    assert !c.seeded && c.state == .Bootstrap && c.target_bps == CC_MIN_TARGET_BPS
+    c.record_rtt(50.0, 2_000)
+    c.tick(3_000_000, 2_000)
+    assert c.seeded && c.target_bps >= CC_INITIAL_TARGET_BPS
+}
+
+test "losses are forgotten after the window" {
+    let c = LinkCongestionState.new()
+    c.record_loss(1_000, 100, 0)
+    assert c.loss_permille() == 100
+    c.record_loss(0, 0, CC_LOSS_WINDOW_MS + 10)
+    assert c.loss_permille() == 0
+}
+
+test "the round-trip floor holds for its window and then follows the path" {
+    let c = LinkCongestionState.new()
+    c.record_rtt(20.0, 0)
+    for second in 1..=10u64 { c.record_rtt(80.0, second * 1_000) }
+    assert c.rtt_min_ms == Option.Some(20.0)
+    for second in 11..=40u64 { c.record_rtt(80.0, second * 1_000) }
+    assert c.rtt_min_ms == Option.Some(80.0)
+}
+
+test "a round trip counts for more the older the last one is" {
+    let bands: [(u64, f64); 5] = [(100, 1800.0 / 17.0), (250, 1000.0 / 9.0), (500, 120.0), (1_000, 150.0), (2_000, 200.0)]
+    for band in bands {
+        let c = LinkCongestionState.new()
+        c.record_rtt(100.0, 0)
+        c.record_rtt(200.0, band.0)
+        assert (c.rtt_ewma_ms - band.1).abs() < 0.01
+    }
+}
+
+test "a stable round trip climbs faster than a jittery one" {
+    let flat = LinkCongestionState.new()
+    let jittery = LinkCongestionState.new()
+    for i in 0..10u64 {
+        flat.record_rtt(50.0, i * 100)
+        flat.tick(2_000_000, i * 100)
+        jittery.record_rtt(if i % 2 == 0 { 30.0 } else { 80.0 }, i * 100)
+        jittery.tick(2_000_000, i * 100)
+    }
+    assert flat.state == .Climbing && flat.climb_mode == .Hai
+    assert jittery.state == .Climbing && jittery.climb_mode == .Normal
+}
+
+test "a cut is followed by five faster ticks" {
+    let c = cc_seeded(50.0, 2_000_000)
+    c.record_loss(1_000, 100, 100)
+    c.tick(2_000_000, 100)
+    assert c.state == .BackingOff
+    for i in 0..CC_FAST_RECOVERY_TICKS.to_u64() {
+        c.tick(2_000_000, 1_200 + i)
+        assert c.state == .Climbing && c.climb_mode == .FastRecovery
+    }
+    c.tick(2_000_000, 1_300)
+    assert c.state == .Climbing && c.climb_mode != .FastRecovery
+}
+
+test "a doubled round trip cuts once, and the link climbs when it recovers" {
+    let c = cc_seeded(20.0, 2_000_000)
+    let cuts: u64 = 0
+    for i in 1..20u64 {
+        let before = c.target_bps
+        c.record_rtt(60.0, i * 600)
+        c.tick(2_000_000, i * 600)
+        if c.target_bps < before { cuts += 1 }
+    }
+    assert c.state == .Drain && cuts == 1
+    for i in 20..35u64 {
+        c.record_rtt(20.0, i * 600)
+        c.tick(2_000_000, i * 600)
+    }
+    assert c.state == .Climbing && c.rtt_ewma_ms < 30.0
+}
+
+test "lasting loss degrades a link until it is well clear of it" {
+    let c = LinkCongestionState.new()
+    c.record_rtt(50.0, 0)
+    for i in 1..=40u64 {
+        c.record_loss(1_000, 800, i * 200)
+        c.tick(2_000_000, i * 200)
+    }
+    assert c.snapshot().loss_degraded
+    for i in 41..=100u64 {
+        c.record_loss(1_000, 0, i * 200)
+        c.tick(2_000_000, i * 200)
+    }
+    assert !c.snapshot().loss_degraded
+}
+
+test "one bad window does not degrade a link" {
+    let c = LinkCongestionState.new()
+    c.record_rtt(50.0, 0)
+    c.record_loss(1_000, 900, 200)
+    c.tick(2_000_000, 200)
+    c.record_loss(10_000, 0, 400)
+    c.tick(2_000_000, 1_600)
+    assert !c.snapshot().loss_degraded
+}
+
+test "a burst does not run the target away" {
+    let c = cc_seeded(50.0, 50_000_000)
+    assert c.target_bps >= CC_INITIAL_TARGET_BPS && c.target_bps <= 5 * CC_INITIAL_TARGET_BPS
+
+    let steady = LinkCongestionState.new()
+    for i in 0..8u64 {
+        steady.record_rtt(50.0, i * 100)
+        steady.tick(2_000_000, i * 100)
+    }
+    let before = steady.target_bps
+    steady.record_rtt(50.0, 900)
+    steady.tick(50_000_000, 900)
+    assert steady.target_bps <= before * 4
+}
+
+test "totals become a loss sample from the second reading on" {
+    let c = LinkCongestionState.new()
+    c.observe_traffic(1_000_000, 5, 0)
+    assert c.loss_samples.is_empty()
+    // 1 MB is 759 packets.
+    c.observe_traffic(2_000_000, 10, 100)
+    assert c.window_sent == 759 && c.window_lost == 5 && c.loss_permille() == 6
+    c.observe_traffic(2_000_000, 10, 200)
+    assert c.loss_samples.len() == 1
+}
+
+test "losses reported after a link went quiet still count" {
+    let c = LinkCongestionState.new()
+    c.observe_traffic(1_000_000, 0, 0)
+    c.observe_traffic(1_000_000, 5, 100)
+    assert c.window_sent == 1 && c.loss_permille() == 5_000
+}

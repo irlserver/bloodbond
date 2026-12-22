@@ -1,0 +1,300 @@
+namespace srtla_send
+
+bundle NetLive = { NetSys, std.sys.Poll.Live, std.Log.Null }
+
+/// Loopback delivers a moment later, so a test sleeps until something is there.
+priv fn await_datagram(fd: std.os.Fd) needs { NetSys } fails { std.os.Errno } {
+    let waiting = std.os.poll_batch(fd.borrow().raw_fd(), 1)
+    let _ = std.os.Libc.poll(mut waiting, std.ffi.CNfds.from_u64(1), 2_000)?
+}
+
+priv fn loopback_receiver() -> EncoderListener needs { NetSys, std.Log } fails { SocketFailure } {
+    EncoderListener.open(std.sys.SocketAddr.localhost(0))?
+}
+
+priv fn loopback_uplink(
+    receiver: EncoderListener, generation: u64,
+) -> UplinkSocket needs { NetSys, std.Log } fails { SocketFailure } {
+    let remote = std.sys.SocketAddr.localhost(receiver.port()?)
+    UplinkSocket.open(.V4(std.sys.Ipv4Addr.LOCALHOST), remote, generation)?
+}
+
+/// `sizes[i]` bytes of value `i`, for each packet.
+priv fn batch_of(sizes: [u64]) -> bond.Drained {
+    let batch = bond.Batch.new()
+    for i in 0..sizes.len {
+        let packet: Vec<u8> = Vec.filled(sizes[i], i.to_u8())
+        let _ = batch.queue_packet(packet, .None, 0)
+    }
+    provide { std.Log.Null } { batch.drain(0) }
+}
+
+/// Every datagram that arrives until `n` have, each as its length and first byte.
+priv fn receive_all(receiver: EncoderListener, n: u64) -> Vec<(u64, u8)> needs { NetSys } fails { SocketFailure } {
+    let inbox = ReceiveBatch.new()
+    let got: Vec<(u64, u8)> = []
+    while got.len() < n {
+        await_datagram(receiver.fd) ?? ()
+        let count = receiver.receive(mut inbox)?
+        if count == 0 { break }
+        for i in 0..count {
+            let p = inbox.packet(i)
+            got.push((p.len, if p.is_empty() { 0 } else { p[0] }))
+        }
+    }
+    got
+}
+
+test "a datagram goes to the receiver and its answer comes back, over IPv4 and IPv6" {
+    provide { NetLive } {
+        for any in [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] {
+            let receiver = EncoderListener.open(any)?
+            defer receiver.close()
+            let s = UplinkSocket.open(any.ip(), any.with_port(receiver.port()?), 7)?
+            defer s.close()
+            assert s.last_sent_ms == .None
+            s.send([1, 2, 3], 50)?
+            assert s.last_sent_ms == .Some(50)
+            let inbox = ReceiveBatch.new()
+            await_datagram(receiver.fd)?
+            assert receiver.receive(mut inbox)? == 1
+            assert inbox.packet(0) == [1, 2, 3]
+            let uplink = inbox.source(0)
+            assert uplink.ip() == any.ip()
+            assert receiver.receive(mut inbox)? == 0
+            assert inbox.len() == 0
+            receiver.send_to([9], uplink)?
+            await_datagram(s.fd)?
+            assert s.receive(mut inbox)? == 1 && inbox.packet(0) == [9]
+        }
+    }
+}
+
+test "an uplink hears a receiver that answers from another address" {
+    provide { NetLive } {
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let other = loopback_receiver()?
+        defer other.close()
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        other.send_to([4], std.sys.SocketAddr.localhost(std.os.port_of(s.fd)?))?
+        await_datagram(s.fd)?
+        let inbox = ReceiveBatch.new()
+        assert s.receive(mut inbox)? == 1 && inbox.packet(0) == [4]
+        assert inbox.source(0).port() == other.port()?
+    }
+}
+
+test "a batch longer than one system call arrives whole and in order" {
+    provide { NetLive } {
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        s.send_batch(batch_of([]), 5)?
+        assert s.last_sent_ms == .None
+        s.send_batch(batch_of(Vec.filled<u64>(70, 1316)), 90)?
+        assert s.last_sent_ms == .Some(90)
+        assert receive_all(receiver, 70)? == [(1316, i.to_u8()) for i in 0..70]
+    }
+}
+
+test "a batch through a send buffer that holds two packets arrives whole" {
+    provide { NetLive } {
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        std.os.set_option(s.fd, std.os.SOL_SOCKET, SO_SNDBUF_OPTION, 4_096)?
+        s.send_batch(batch_of(Vec.filled<u64>(40, 1316)), 1)?
+        assert receive_all(receiver, 40)?.len() == 40
+    }
+}
+
+test "one receive brings at most a batch, and the poller keeps reporting the rest" {
+    provide { NetLive } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        receiver.register(mut poller)?
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        s.send_batch(batch_of(Vec.filled<u64>(DATAGRAM_BATCH + 3, 10)), 1)?
+        let inbox = ReceiveBatch.new()
+        let events: Vec<std.sys.PollEvent> = []
+        let total: u64 = 0
+        while total < DATAGRAM_BATCH + 3 {
+            assert std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000))? == 1
+            assert Source.from_token(events[0].token) == .Some(.Encoder)
+            let n = receiver.receive(mut inbox)?
+            assert n <= DATAGRAM_BATCH
+            total += n
+        }
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+    }
+}
+
+test "a datagram longer than an MTU is cut, and an empty one counts" {
+    provide { NetLive } {
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        s.send_batch(batch_of([1500, 1501, 4000, 0, 7]), 1)?
+        assert receive_all(receiver, 5)? == [(1500, 0), (1500, 1), (1500, 2), (0, 0), (7, 4)]
+    }
+}
+
+test "a batch that breaks says how much got away, and that much counts as sent" {
+    provide { NetLive } {
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        let why = os_error_text(std.os.EMSGSIZE)
+        let said = try { s.send_batch(batch_of([10, 10, 70_000, 10]), 8)?; "" } catch { e => e.text() }
+        assert said == "2 of 4 datagrams sent before the socket failed: $why"
+        assert s.last_sent_ms == .Some(8)
+        assert receive_all(receiver, 2)?.len() == 2
+    }
+}
+
+test "a send that fails leaves the last send time alone" {
+    provide { NetLive } {
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        s.remote = std.sys.SocketAddr.localhost_v6(9)
+        let said = try { s.send([1], 8)?; "" } catch { e => e.debug_text() }
+        // Linux names the family, Darwin only finds no way there.
+        let code = if std.os.linux() { std.os.EAFNOSUPPORT } else { std.os.EHOSTUNREACH }
+        assert said == os_error_debug(code)
+        assert s.last_sent_ms == .None
+        s.remote = std.sys.SocketAddr.localhost(receiver.port()?)
+        s.send([1], 0)?
+        assert s.last_sent_ms == .Some(1)
+    }
+}
+
+test "an uplink at an address nobody has does not open" {
+    provide { NetLive } {
+        let nobody = std.sys.IpAddr.parse("192.0.2.1")?
+        let reasons = try {
+            UplinkSocket.open(nobody, std.sys.SocketAddr.localhost(9), 1)?.close()
+            Vec.new<str>()
+        } catch { why => why.reasons() }
+        if std.os.linux() {
+            assert reasons == ["bind socket", os_error_text(std.os.EADDRNOTAVAIL)]
+        } else {
+            assert reasons == [
+                "no interface carries uplink address 192.0.2.1"
+                "address 192.0.2.1 is not assigned to any interface"
+            ]
+        }
+    }
+}
+
+test "rebuilding gives the uplink a new socket and generation under the same receiver" {
+    provide { NetLive } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        s.register(mut poller)?
+        s.send([1], 10)?
+        let (remote, port) = (s.remote, std.os.port_of(s.fd)?)
+
+        s.rebuild(.V4(std.sys.Ipv4Addr.LOCALHOST), 2, mut poller)?
+        assert s.generation == 2 && s.remote == remote && s.last_sent_ms == .None
+        assert std.os.port_of(s.fd)? != port
+        receiver.send_to([5], std.sys.SocketAddr.localhost(std.os.port_of(s.fd)?))?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000))? == 1
+        assert Source.from_token(events[0].token) == .Some(.Uplink { generation: 2 })
+    }
+}
+
+test "a rebuild that fails leaves the old socket working" {
+    provide { NetLive } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let s = loopback_uplink(receiver, 1)?
+        defer s.close()
+        s.register(mut poller)?
+        s.send([1], 10)?
+        let nobody = std.sys.IpAddr.parse("192.0.2.1")?
+        let said = try { s.rebuild(nobody, 2, mut poller)?; "" } catch { e => e.text() }
+        assert said == (if std.os.linux() { "bind socket" } else { "no interface carries uplink address 192.0.2.1" })
+        assert s.generation == 1 && s.last_sent_ms == .Some(10)
+        s.send([2], 11)?
+        assert receive_all(receiver, 2)? == [(1, 1), (1, 2)]
+    }
+}
+
+test "a paused uplink stays quiet until it is resumed" {
+    provide { NetLive } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let s = loopback_uplink(receiver, 3)?
+        defer s.close()
+        s.register(mut poller)?
+        s.pause(mut poller)
+        receiver.send_to([5], std.sys.SocketAddr.localhost(std.os.port_of(s.fd)?))?
+        await_datagram(s.fd)?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+        s.resume(mut poller)?
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000))? == 1
+        s.deregister(mut poller)
+        s.deregister(mut poller)
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+    }
+}
+
+test "uplinks live in a list where one is replaced and another removed" {
+    provide { NetLive } {
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let sockets = Vec.new_linear<UplinkSocket>()
+        defer close_uplinks(move sockets)
+        for generation in 1..4 { sockets.push_linear(loopback_uplink(receiver, generation)?) }
+        sockets[1].rebuild(.V4(std.sys.Ipv4Addr.LOCALHOST), 9, mut poller)?
+        sockets.remove(0)?.close()
+        assert sockets.len_linear() == 2
+        assert sockets[0].generation == 9 && sockets[1].generation == 3
+        for i in 0..2 { sockets[i].send([i.to_u8()], 1)? }
+        assert receive_all(receiver, 2)? == [(1, 0), (1, 1)]
+    }
+}
+
+priv fn close_uplinks(move sockets: Vec<UplinkSocket>) needs { NetSys } {
+    sockets.drain_with() { move s => s.close() }
+}
+
+test "an IPv4-mapped source reaches an IPv4 receiver from its IPv4 address" {
+    // Darwin looks for an interface carrying the mapped form, and none does.
+    if !std.os.linux() { return }
+    provide { NetLive } {
+        let receiver = loopback_receiver()?
+        defer receiver.close()
+        let mapped = std.sys.IpAddr.parse("::ffff:127.0.0.1")?
+        let s = UplinkSocket.open(mapped, std.sys.SocketAddr.localhost(receiver.port()?), 1)?
+        defer s.close()
+        s.send([6], 1)?
+        await_datagram(receiver.fd)?
+        let inbox = ReceiveBatch.new()
+        assert receiver.receive(mut inbox)? == 1
+        assert inbox.source(0).ip().text() == "127.0.0.1"
+    }
+}

@@ -1,0 +1,35 @@
+/// Picks the link for each packet.
+namespace bond
+
+/// The index of the link the next packet should take, or `.None` when no link can carry it.
+///
+/// `last_idx` is the link the previous packet took, which enhanced selection stays with until another
+/// one is clearly better. Runs once per packet and does not allocate.
+@inline
+pub fn select_connection_idx(mut links: [Link], last_idx: Option<u64>, now_ms: u64, s: Settings) -> Option<u64>
+    needs { std.Log }
+{
+    apply_stall_gate(mut links, now_ms, s)
+    match s.mode {
+        .Classic => {
+            // Only enhanced selection maintains these flags, so a change of mode would freeze them.
+            for l in mut links { l.clear_quality_gate_state() }
+            select_classic(links, now_ms)
+        }
+        .Enhanced => select_enhanced(mut links, last_idx, now_ms, s.scores_quality())
+    }
+}
+
+/// Updates every link's stall state and decides which links are held out for it.
+///
+/// A link is only held out while another one is healthy, so the last usable link always stays and the
+/// selectors can skip a gated link without a second thought. Also passes the settings that the
+/// timeout and rejoin checks read on to each link.
+priv fn apply_stall_gate(mut links: [Link], now_ms: u64, s: Settings) needs { std.Log } {
+    let any_healthy = false
+    for l in mut links {
+        if l.refresh_stall_state(now_ms, s) { any_healthy = true }
+    }
+    if !s.stall_deselect { return }
+    for l in mut links { l.apply_stall_gate_decision(any_healthy) }
+}

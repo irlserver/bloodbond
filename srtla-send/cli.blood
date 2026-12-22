@@ -1,0 +1,276 @@
+/// Reads the command line.
+namespace srtla_send
+
+/// The options that can come from the command line or from the config file. `.None` is not given.
+@derive(Eq, Show)
+pub struct Tuning {
+    pub mode: Option<bond.Mode> = .None
+    pub no_quality: Option<bool> = .None
+    pub no_stall_deselect: Option<bool> = .None
+    pub stall_min_in_flight: Option<i32> = .None
+    pub stall_ack_stale_ms: Option<u64> = .None
+    pub conn_timeout_ms: Option<u64> = .None
+    pub listen_addr: Option<std.sys.IpAddr> = .None
+}
+
+/// What was typed. Nothing here has a default filled in.
+pub struct CliOptions {
+    pub listen_port: u16 = 0
+    pub receiver_host: str = ""
+    pub receiver_port: u16 = 0
+    pub ips_file: str = ""
+    pub config_file: Option<str> = .None
+    pub control_socket: Option<str> = .None
+    pub priority_bind: Option<std.sys.SocketAddr> = .None
+    pub metrics_bind: Option<std.sys.SocketAddr> = .None
+    pub no_rehome: bool = false
+    pub tuning: Tuning = Tuning {}
+}
+
+pub enum Parsed {
+    Run { options: CliOptions }
+    /// Print this on standard output and exit with status 0.
+    Print { text: str }
+    /// Print this on standard error and exit with status 2.
+    UsageError { text: str }
+}
+
+/// Reads the arguments that follow the program's name.
+pub fn parse_args(args: [str]) -> Parsed {
+    let reader = ArgReader {}
+    try {
+        reader.read_all(args)?
+        if reader.seen.contains(.Version) { return .Print("${version_line()}\n") }
+        .Run(move reader.options)
+    } catch {
+        ArgStop.Help => .Print(help_text())
+        ArgStop.Usage { text } => .UsageError(text)
+    }
+}
+
+/// Why reading stopped before the last argument.
+priv enum ArgStop {
+    Help
+    Usage { text: str }
+}
+
+/// An argument that has been read but not checked. A complaint about an argument's place in the line
+/// comes before one about the value just ahead of it, so values wait here until the next argument has
+/// been recognised.
+priv enum HeldArg {
+    Nothing
+    Positional { index: u64, text: str }
+    Option { flag: Flag, value: Option<str> }
+}
+
+priv struct ArgReader {
+    specs: Vec<FlagSpec> = flag_specs()
+    options: CliOptions = CliOptions {}
+    seen: Vec<Flag> = []
+    positionals: u64 = 0
+    held: HeldArg = .Nothing
+}
+
+priv fn ArgReader.read_all(mut r: ArgReader, args: [str]) fails { ArgStop } {
+    let only_positionals = false
+    for arg in args {
+        if only_positionals {
+            r.read_positional(arg)?
+        } else if arg == "--" {
+            only_positionals = true
+        } else if arg.starts_with("--") {
+            r.read_long(arg)?
+        } else if arg.starts_with("-") && arg != "-" {
+            r.read_shorts(arg)?
+        } else if r.held is .Option { flag, value: .None } {
+            r.held = .Option { flag, value: .Some(arg.clone()) }
+        } else {
+            r.read_positional(arg)?
+        }
+    }
+    r.settle()?
+    if r.positionals < POSITIONALS.len() && !r.seen.contains(.Version) {
+        let missing = "the following required arguments were not provided:"
+        for name in POSITIONALS[r.positionals..] { missing.push("\n  <$name>") }
+        fail .Usage(usage_error(missing, true))
+    }
+}
+
+priv fn ArgReader.read_positional(mut r: ArgReader, arg: str) fails { ArgStop } {
+    if r.positionals == POSITIONALS.len() { fail unexpected_arg(arg, "") }
+    r.settle()?
+    r.held = .Positional { index: r.positionals, text: arg.clone() }
+    r.positionals += 1
+}
+
+/// Reads `--name` or `--name=value`.
+priv fn ArgReader.read_long(mut r: ArgReader, arg: str) fails { ArgStop } {
+    let equals = arg.find("=") ?? arg.len()
+    let name = arg[2..equals]
+    let value: Option<str> = if equals < arg.len() { .Some(arg[equals + 1..].clone()) } else { .None }
+    let .Some(i) = r.specs.find_index({ s => s.name == name }) else {
+        let names = [s.name.clone() for s in r.specs]
+        fail match closest_name(name, names) {
+            .Some(near) => unexpected_arg("--$name", "a similar argument exists: '--$near'")
+            .None => unexpected_arg("--$name", as_value_tip("--$name"))
+        }
+    }
+    let flag = r.specs[i].flag
+    if r.specs[i].value.is_empty() {
+        if value is .Some(v) {
+            fail .Usage(usage_error("unexpected value '$v' for '--$name' found; no more were expected", true))
+        }
+        r.settle()?
+        return r.switch_on(flag)?
+    }
+    r.settle()?
+    // An attached value is complete, so it needs no waiting.
+    let complete = value is .Some
+    r.held = .Option { flag, value }
+    if complete { r.settle()? }
+}
+
+/// Reads `-v`, or several such letters behind one dash.
+priv fn ArgReader.read_shorts(mut r: ArgReader, arg: str) fails { ArgStop } {
+    for c in arg[1..].chars() {
+        let letter = std.text.from_scalar(c)
+        let .Some(i) = r.specs.find_index({ s => s.short == letter }) else {
+            fail unexpected_arg("-$letter", as_value_tip("-$letter"))
+        }
+        r.settle()?
+        r.switch_on(r.specs[i].flag)?
+    }
+}
+
+/// Checks and stores the argument being held.
+priv fn ArgReader.settle(mut r: ArgReader) fails { ArgStop } {
+    match std.mem.replace(mut r.held, .Nothing) {
+        .Nothing => {}
+        .Positional { index, text } => r.store_positional(index, text)?
+        .Option { flag, value } => {
+            let .Some(i) = r.specs.find_index({ s => s.flag == flag }) else { return }
+            let spec = r.specs[i]
+            let title = spec.title()
+            let choices = if spec.choices.is_empty() { "" } else { "\n  [possible values: ${spec.choices}]" }
+            let missing = "a value is required for '$title' but none was supplied$choices"
+            let .Some(text) = value else { fail .Usage(usage_error(missing, false)) }
+            r.claim(flag)?
+            if flag == .Mode && text.is_empty() { fail .Usage(usage_error(missing, false)) }
+            r.store_option(flag, title, text)?
+        }
+    }
+}
+
+/// Notes that an option was given, which is allowed once.
+priv fn ArgReader.claim(mut r: ArgReader, flag: Flag) fails { ArgStop } {
+    if r.seen.contains(flag) {
+        let title = for s in r.specs { if s.flag == flag { break s.title() } } else { "" }
+        fail .Usage(usage_error("the argument '$title' cannot be used multiple times", true))
+    }
+    r.seen.push(flag)
+}
+
+/// Stores an option that takes no value.
+priv fn ArgReader.switch_on(mut r: ArgReader, flag: Flag) fails { ArgStop } {
+    if flag == .Help { fail .Help }
+    r.claim(flag)?
+    if flag == .NoQuality { r.options.tuning.no_quality = .Some(true) }
+    if flag == .NoStallDeselect { r.options.tuning.no_stall_deselect = .Some(true) }
+    if flag == .NoRehome { r.options.no_rehome = true }
+}
+
+priv fn ArgReader.store_positional(mut r: ArgReader, index: u64, text: str) fails { ArgStop } {
+    let title = "[${POSITIONALS[index]}]"
+    if index == 0 { r.options.listen_port = port_arg(title, text)? }
+    if index == 1 { r.options.receiver_host = text.clone() }
+    if index == 2 { r.options.receiver_port = port_arg(title, text)? }
+    if index == 3 { r.options.ips_file = text.clone() }
+}
+
+priv fn ArgReader.store_option(mut r: ArgReader, flag: Flag, title: str, text: str) fails { ArgStop } {
+    match flag {
+        .ControlSocket => r.options.control_socket = .Some(text.clone())
+        .Config => r.options.config_file = .Some(text.clone())
+        .ListenAddr => r.options.tuning.listen_addr = .Some(
+            std.sys.IpAddr.parse(text) ?? fail invalid_arg(title, text, "invalid IP address syntax"))
+        .Mode => r.options.tuning.mode = .Some(bond.Mode.from_name(text) ?? fail invalid_mode(title, text))
+        .StallMinInFlight => {
+            let n = signed_arg(title, text, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?
+            r.options.tuning.stall_min_in_flight = .Some(n.to_i32())
+        }
+        .StallAckStaleMs => r.options.tuning.stall_ack_stale_ms = .Some(unsigned_arg(title, text)?)
+        .ConnTimeoutMs => r.options.tuning.conn_timeout_ms = .Some(unsigned_arg(title, text)?)
+        .PriorityBind => r.options.priority_bind = .Some(socket_arg(title, text)?)
+        .MetricsBind => r.options.metrics_bind = .Some(socket_arg(title, text)?)
+        .Version | .NoQuality | .NoStallDeselect | .NoRehome | .Help => {}
+    }
+}
+
+priv fn as_value_tip(arg: str) -> str { "to pass '$arg' as a value, use '-- $arg'" }
+
+priv fn unexpected_arg(arg: str, tip: str) -> ArgStop {
+    let hint = if tip.is_empty() { "" } else { "\n\n  tip: $tip" }
+    .Usage(usage_error("unexpected argument '$arg' found$hint", true))
+}
+
+priv fn invalid_arg(title: str, text: str, reason: str) -> ArgStop {
+    .Usage(usage_error("invalid value '$text' for '$title': $reason", false))
+}
+
+priv fn invalid_mode(title: str, text: str) -> ArgStop {
+    let problem = "invalid value '$text' for '$title'\n  [possible values: $MODE_CHOICES]"
+    if closest_name(text, ["classic", "enhanced"]) is .Some(near) {
+        problem.push("\n\n  tip: a similar value exists: '$near'")
+    }
+    .Usage(usage_error(problem, false))
+}
+
+priv fn port_arg(title: str, text: str) -> u16 fails { ArgStop } {
+    signed_arg(title, text, 0, 65_535)?.to_u16()
+}
+
+priv fn signed_arg(title: str, text: str, low: i64, high: i64) -> i64 fails { ArgStop } {
+    let n = try { std.num.parse_i64(without_plus_sign(text))? } catch {
+        std.Overflow => fail invalid_arg(title, text, if text.starts_with("-") {
+            "number too small to fit in target type"
+        } else {
+            "number too large to fit in target type"
+        })
+        std.Malformed { .. } => fail invalid_arg(title, text, not_a_number(text))
+    }
+    if n < low || n > high { fail invalid_arg(title, text, "$n is not in $low..=$high") }
+    n
+}
+
+priv fn unsigned_arg(title: str, text: str) -> u64 fails { ArgStop } {
+    try { std.num.parse_u64(without_plus_sign(text))? } catch {
+        std.Overflow => fail invalid_arg(title, text, "number too large to fit in target type")
+        std.Malformed { .. } => fail invalid_arg(title, text, not_a_number(text))
+    }
+}
+
+/// A leading plus sign is allowed and means nothing.
+priv fn without_plus_sign(text: str) -> str {
+    if !text.starts_with("+") || text.len() == 1 { return text.clone() }
+    let next = text.byte(1)
+    if next == '-' || next == '+' { text.clone() } else { text[1..].clone() }
+}
+
+priv fn not_a_number(text: str) -> str {
+    if text.is_empty() { "cannot parse integer from empty string" } else { "invalid digit found in string" }
+}
+
+/// The parser in `std` refuses zeros in front of a port or an IPv6 zone, which are accepted here.
+priv fn socket_arg(title: str, text: str) -> std.sys.SocketAddr fails { ArgStop } {
+    let plain = drop_zeros_after(drop_zeros_after(text, ":"), "%")
+    std.sys.SocketAddr.parse(plain) ?? fail invalid_arg(title, text, "invalid socket address syntax")
+}
+
+/// Drops the leading zeros of the number behind the last `mark`.
+priv fn drop_zeros_after(text: str, mark: str) -> str {
+    let at = text.rfind(mark) ?? return text.clone()
+    let from = at + 1
+    let to = from
+    while to + 1 < text.len() && text.byte(to) == '0' && std.text.is_ascii_digit(text.byte(to + 1)) { to += 1 }
+    "${text[..from]}${text[to..]}"
+}

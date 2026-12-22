@@ -1,0 +1,79 @@
+namespace bond
+
+/// Runs a tick a second with the link down and returns the ticks between consecutive attempts.
+fn ticks_between_attempts(mut r: Reconnection, attempts: u64) -> Vec<u64> needs { std.Log } {
+    let gaps: Vec<u64> = []
+    let last: Option<u64> = .None
+    let tick: u64 = 0
+    while gaps.len() + 1 < attempts {
+        let now_ms = 50_000 + tick * 1_000
+        if r.should_attempt_reconnect(now_ms) {
+            r.record_attempt("test", now_ms)
+            if last is .Some(before) { gaps.push(tick - before) }
+            last = .Some(tick)
+        }
+        tick += 1
+    }
+    gaps
+}
+
+fn established_reconnection() -> Reconnection { Reconnection { connection_established_ms: 1_000 } }
+
+test "four fast attempts, then one every five seconds" {
+    provide { std.Log.Null } {
+        let r = established_reconnection()
+        assert ticks_between_attempts(mut r, 8) == [1, 1, 1, 5, 5, 5, 5]
+        r.mark_success("test")
+        assert r.reconnect_failure_count == 0
+        r.last_reconnect_attempt_ms = 0
+        assert ticks_between_attempts(mut r, 5) == [1, 1, 1, 5]
+    }
+}
+
+test "a retry lands on the tick it is due despite jitter, and not a tick early" {
+    provide { std.Log.Null } {
+        let r = established_reconnection()
+        r.record_attempt("test", 50_003)
+        assert r.should_attempt_reconnect(51_000)
+        let slow = Reconnection { reconnect_failure_count: 3, ..established_reconnection() }
+        slow.record_attempt("test", 50_000)
+        assert !slow.should_attempt_reconnect(54_000) && slow.should_attempt_reconnect(55_000)
+        assert !slow.should_attempt_reconnect(54_499) && slow.should_attempt_reconnect(54_500)
+    }
+}
+
+test "the first registration is retried every tick and not counted" {
+    provide { std.Log.Null } {
+        let r = Reconnection.new_with_grace(5_000)
+        assert r.startup_grace_deadline_ms == 10_000
+        assert r.in_startup_grace(9_999) && !r.in_startup_grace(10_000)
+        assert !r.should_attempt_reconnect(10_000) && r.should_attempt_reconnect(10_001)
+        r.record_attempt("test", 10_001)
+        assert r.reconnect_failure_count == 0
+        assert r.should_attempt_reconnect(11_000)
+    }
+}
+
+test "a registration probe goes out every second between slow rebuilds" {
+    provide { std.Log.Null } {
+        let r = Reconnection {}
+        r.mark_established("l", 1)
+        for i in 0..4u64 {
+            let now_ms = 10_000 + i * 1_000
+            assert r.should_attempt_reconnect(now_ms) && !r.should_probe(now_ms)
+            r.record_attempt("l", now_ms)
+        }
+        for i in 1..5u64 {
+            let now_ms = 13_000 + i * 1_000
+            assert !r.should_attempt_reconnect(now_ms) && r.should_probe(now_ms)
+            r.record_probe(now_ms)
+            assert !r.should_probe(now_ms + 100)
+        }
+        assert r.should_attempt_reconnect(18_000)
+    }
+}
+
+test "a link that never registered is not probed" {
+    let r = Reconnection { reconnect_failure_count: 4 }
+    assert !r.should_probe(100_000)
+}

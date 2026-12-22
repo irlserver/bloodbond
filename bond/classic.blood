@@ -1,0 +1,20 @@
+/// Selection as the original C sender does it.
+namespace bond
+
+/// The usable link with the highest window per packet in flight, times its operator weight. The first
+/// of equals wins.
+@inline
+pub fn select_classic(links: [Link], now_ms: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score: i32 = -1
+    for i in 0..links.len() {
+        let l = links[i]
+        if l.is_timed_out(now_ms) || !l.is_schedulable() || l.stall_gated { continue }
+        let score = l.classic_weighted_score()
+        if score > best_score {
+            best_score = score
+            best = .Some(i)
+        }
+    }
+    best
+}

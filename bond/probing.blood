@@ -1,0 +1,100 @@
+/// Times every link before the first registration, so that REG1 goes out on the fastest one.
+///
+/// Each link sends a REG2 with an id no receiver knows. The REG_NGP that comes back gives the round
+/// trip.
+namespace bond
+
+priv const PROBING_LOG: str = "srtla_core::registration::probing"
+/// How long to wait for the slowest link's answer.
+priv const PROBE_WAIT_MS: u64 = 2_000
+
+@derive(Copy, Eq, Show)
+priv enum ProbingState { NotStarted, WaitingForProbes, Complete }
+
+@derive(Copy)
+priv struct ProbeResult {
+    conn_id: u64
+    sent_ms: u64
+    rtt_ms: Option<u64> = .None
+}
+
+priv fn probing_log(level: std.log.Level, msg: str) needs { std.Log } {
+    std.Log.log(level, PROBING_LOG, msg, [])
+}
+
+/// The probe to send on each link, by `conn_id`. Empty once probing has begun or a link is registered.
+///
+/// `probe_id` is random. A probe the kernel drops counts as sent, and the wait then runs out.
+pub fn Registration.start_probing(
+    mut r: Registration,
+    mut links: [Link],
+    probe_id: [u8; 256],
+    now_ms: u64,
+) -> Vec<(u64, Vec<u8>)> needs { std.Log } {
+    let probes: Vec<(u64, Vec<u8>)> = []
+    if r.probing != .NotStarted || r.active_connections > 0 { return probes }
+    probing_log(.Info, "Starting RTT probing for ${links.len()} connections")
+    r.probe_results.clear()
+    if links.is_empty() {
+        probing_log(.Warn, "No connections available for probing - using first connection as fallback")
+        r.probing = .Complete
+        return probes
+    }
+    for link in mut links {
+        probes.push((link.conn_id, link.probe_reg2_packet(probe_id, now_ms)))
+        r.probe_results.push(ProbeResult { conn_id: link.conn_id, sent_ms: now_ms })
+    }
+    r.probing = .WaitingForProbes
+    r.pending_timeout_at_ms = now_ms + PROBE_WAIT_MS
+    probing_log(.Info, "Waiting for probe responses from ${links.len()} connections")
+    probes
+}
+
+/// Records the round trip of the first answer on this link.
+priv fn record_probe_response(mut r: Registration, conn_id: u64, now_ms: u64) needs { std.Log } {
+    for result in mut r.probe_results {
+        if result.conn_id != conn_id { continue }
+        if result.rtt_ms is .None {
+            let rtt = now_ms.saturating_sub(result.sent_ms)
+            result.rtt_ms = .Some(rtt)
+            probing_log(.Info, "Probe response from connection ${conn_hex(conn_id)} (RTT: ${rtt}ms)")
+        }
+        return
+    }
+}
+
+/// Ends probing once every link has answered or the wait is over, and chooses the link for REG1: the
+/// fastest, or the first when none answered. Returns whether probing ended now.
+pub fn Registration.check_probing_complete(mut r: Registration, now_ms: u64) -> bool needs { std.Log } {
+    if !r.is_probing() { return false }
+    let responded: u64 = 0
+    let best: Option<(u64, u64)> = .None
+    for result in r.probe_results {
+        let .Some(rtt) = result.rtt_ms else { continue }
+        responded += 1
+        if best is .Some((_, lowest)) && rtt >= lowest { continue }
+        best = .Some((result.conn_id, rtt))
+    }
+    let total = r.probe_results.len()
+    let timed_out = now_ms >= r.pending_timeout_at_ms
+    if responded < total && !timed_out { return false }
+
+    if timed_out {
+        probing_log(.Info, "Probe timeout reached - $responded of $total connections responded")
+    } else {
+        probing_log(.Info, "All $responded probe responses received")
+    }
+    if best is .Some((conn_id, rtt)) {
+        r.reg1_target = .Some(conn_id)
+        probing_log(.Info, "Selected connection ${conn_hex(conn_id)} for initial registration (RTT: ${rtt}ms)")
+    } else {
+        probing_log(.Warn, "No connections responded to probes - will use first connection")
+        r.reg1_target = if total > 0 { .Some(r.probe_results[0].conn_id) } else { .None }
+    }
+    r.reg1_next_send_at_ms = now_ms
+    r.probing = .Complete
+    r.pending_timeout_at_ms = 0
+    true
+}
+
+pub fn Registration.is_probing(r: Registration) -> bool { r.probing == .WaitingForProbes }

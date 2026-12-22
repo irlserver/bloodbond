@@ -1,0 +1,124 @@
+namespace srtla_send
+
+/// Sleeps on the poller, as the event loop does, until `n` lookups have ended.
+priv fn take_lookups(
+    mut l: Lookups, mut poller: std.sys.Poller, n: u64, now_ms: u64,
+) -> Vec<LookupResult> needs { NetSys, std.sys.Poll } fails { std.sys.IoError } {
+    let ended: Vec<LookupResult> = []
+    let events: Vec<std.sys.PollEvent> = []
+    while ended.len() < n {
+        if l.finished(now_ms) is .Some(r) { ended.push(r); continue }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000_000))? == 0 { break }
+        assert Source.from_token(events[0].token) == .Some(.Lookup)
+    }
+    ended
+}
+
+priv fn lookup_said(r: LookupResult) -> str {
+    match r.addresses {
+        .Ok(found) => std.text.join([a.text() for a in found], " ")
+        .Err(why) => std.text.join(why.reasons(), " | ")
+    }
+}
+
+test "an address needs no lookup, and its answer is due at once" {
+    provide { NetLive } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let l = Lookups.open(mut poller)?
+        defer l.close(mut poller)
+        assert l.next_deadline() == .None
+        l.start("192.0.2.7", 5000, .Startup, 100)
+        l.start("2001:db8::7", 5001, .Rehome, 100)
+        assert l.next_deadline() == .Some(0)
+        let ended = take_lookups(mut l, mut poller, 2, 100)?
+        assert ended[0].purpose == .Startup && lookup_said(ended[0]) == "192.0.2.7:5000"
+        assert ended[1].purpose == .Rehome && lookup_said(ended[1]) == "[2001:db8::7]:5001"
+        assert l.finished(100) is .None
+        assert l.next_deadline() == .None
+    }
+}
+
+test "names are looked up side by side, and each answer keeps its purpose" {
+    provide { NetLive } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let l = Lookups.open(mut poller)?
+        defer l.close(mut poller)
+        let pinned = std.sys.SocketAddr.localhost(5000)
+        l.start("localhost", 5000, .Drift { pinned }, 100)
+        l.start("no.such.host.invalid", 5000, .Startup, 100)
+        let ended = take_lookups(mut l, mut poller, 2, 100)?
+        assert ended.len() == 2
+        for r in ended {
+            if r.purpose == .Startup {
+                assert r.host == "no.such.host.invalid"
+                assert lookup_said(r).starts_with("dns lookup | failed to lookup address information: ")
+            } else {
+                assert r.purpose == .Drift { pinned }
+                assert lookup_said(r).contains("127.0.0.1:5000")
+            }
+        }
+    }
+}
+
+test "a host with a NUL in it fails like any other lookup" {
+    provide { NetLive } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let l = Lookups.open(mut poller)?
+        defer l.close(mut poller)
+        l.start("a\0b", 1, .Reload, 100)
+        let ended = take_lookups(mut l, mut poller, 1, 100)?
+        assert lookup_said(ended[0]) == "dns lookup | file name contained an unexpected NUL byte"
+    }
+}
+
+test "a lookup that hangs is given up on after three seconds, and its late answer is dropped" {
+    provide { NetLogged } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let l = Lookups.open(mut poller)?
+        defer l.close(mut poller)
+        // A job whose thread never started stands in for one that hangs.
+        let job = new_lookup_job("slow.example", l.report_to)?
+        let deadline_ms = LookupPurpose.Reload.deadline_ms(1_000)
+        l.pending.push(PendingLookup { job, purpose: .Reload, host: "slow.example", port: 1, deadline_ms })
+        assert l.next_deadline() == .Some(4_000)
+        assert l.finished(3_999) is .None
+        let .Some(r) = l.finished(4_000) else { assert false; return }
+        assert r.answer() is .None
+        assert NetLogLines.take_net_lines()
+            == ["warn srtla_send::net::socket: receiver lookup of slow.example timed out after 3s; staying put"]
+        assert l.next_deadline() == .None && l.abandoned == 1
+
+        let _ = LookupSys.write(l.report_to, LookupReport { job, code: 0, errno: 0 }, std.ffi.CSize.from_u64(16))?
+        assert l.finished(4_001) is .None
+        assert l.abandoned == 0
+    }
+}
+
+test "only a lookup the bond waits for has a deadline" {
+    assert LookupPurpose.Rehome.deadline_ms(5) == .Some(3_005)
+    assert LookupPurpose.Startup.deadline_ms(5) == .None
+    assert LookupPurpose.Drift { pinned: std.sys.SocketAddr.localhost(1) }.deadline_ms(5) == .None
+}
+
+test "a lookup without a usable answer says why the bond stays" {
+    provide { NetLogKept } {
+        let empty = LookupResult { purpose: .Rehome, host: "r.example", addresses: .Ok([]) }
+        assert empty.answer() is .None
+        let failed = LookupResult {
+            purpose: .Rehome, host: "r.example", addresses: .Err(.Steps { chain: ["no luck", "dns lookup"] })
+        }
+        assert failed.answer() is .None
+        assert NetLogLines.take_net_lines() == [
+            "debug srtla_send::net::socket: receiver lookup of r.example returned no addresses; staying put"
+            "debug srtla_send::net::socket: receiver lookup of r.example failed (dns lookup); staying put"
+        ]
+        let found = LookupResult {
+            purpose: .Rehome, host: "r.example", addresses: .Ok([std.sys.SocketAddr.localhost(4)])
+        }
+        assert found.answer() == .Some([std.sys.SocketAddr.localhost(4)])
+    }
+}

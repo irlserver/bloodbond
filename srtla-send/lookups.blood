@@ -1,0 +1,190 @@
+/// Looking up the receiver's addresses without holding up the event loop.
+///
+/// `getaddrinfo` can hang for as long as the resolver likes, so each lookup gets a thread that does nothing else and
+/// reports through a pipe the poller watches. Nobody waits for those threads: a lookup past its deadline is given
+/// up on, and the process can exit with one still running.
+namespace srtla_send
+
+priv const LOOKUP_LOG: str = "srtla_send::net::socket"
+/// How long a lookup made while streaming may take.
+priv const LOOKUP_TIMEOUT_MS: u64 = 3_000
+
+@derive(Copy, Eq, Show)
+pub enum LookupPurpose {
+    Startup
+    Rehome
+    Reload
+    /// Whether the receiver's name still leads to the address an uplink is `pinned` to.
+    Drift { pinned: std.sys.SocketAddr }
+}
+
+/// Only the lookups that a stalled bond waits for have to give up.
+fn LookupPurpose.deadline_ms(p: LookupPurpose, now_ms: u64) -> Option<u64> {
+    match p {
+        .Rehome | .Reload => .Some(now_ms.saturating_add(LOOKUP_TIMEOUT_MS))
+        .Startup | .Drift { .. } => .None
+    }
+}
+
+pub struct LookupResult {
+    pub purpose: LookupPurpose
+    pub host: str
+    pub addresses: Result<Vec<std.sys.SocketAddr>, SocketFailure>
+}
+
+/// The addresses, if the lookup found any. If not, logs why the bond stays where it is.
+pub fn LookupResult.answer(move r: LookupResult) -> Option<Vec<std.sys.SocketAddr>> needs { std.Log } {
+    let LookupResult { host, addresses, .. } = move r
+    let found = match move addresses {
+        .Ok(a) => a
+        .Err(why) => {
+            if why is .TimedOut { .. } {
+                log_lookup_miss(.Warn, "receiver lookup of $host ${why.text()}; staying put")
+            } else {
+                log_lookup_miss(.Debug, "receiver lookup of $host failed (${why.text()}); staying put")
+            }
+            return .None
+        }
+    }
+    if found.is_empty() {
+        log_lookup_miss(.Debug, "receiver lookup of $host returned no addresses; staying put")
+        return .None
+    }
+    .Some(found)
+}
+
+priv fn log_lookup_miss(level: std.log.Level, line: str) needs { std.Log } { std.Log.log(level, LOOKUP_LOG, line, []) }
+
+priv struct PendingLookup {
+    /// Where its thread works, in C memory. The thread sends the address back when it is done.
+    job: u64
+    purpose: LookupPurpose
+    host: str
+    port: u16
+    deadline_ms: Option<u64>
+}
+
+/// Every lookup under way, and the answers nobody has taken yet.
+pub linear struct Lookups {
+    priv reports: std.os.Fd
+    /// The end the threads write to. It outlives them all, so it is never closed while one runs.
+    priv report_to: i32
+    priv pending: Vec<PendingLookup> = []
+    /// Lookups given up on whose thread hasn't come back.
+    priv abandoned: u64 = 0
+    priv settled: Vec<LookupResult> = []
+}
+
+pub fn Lookups.open(
+    mut poller: std.sys.Poller,
+) -> Lookups needs { NetSys, std.sys.Poll } fails { SocketFailure } {
+    let ends = PipeEnds {}
+    try { let _ = LookupSys.pipe(mut ends)? } catch {
+        std.os.Errno { code } => fail SocketFailure.step("open lookup pipe", code)
+    }
+    let reports = std.os.from_raw(ends.read)
+    let report_to = std.os.from_raw(ends.write)
+    errdefer close_socket(move reports)
+    errdefer close_socket(move report_to)
+    try { std.os.set_nonblocking(reports)? } catch {
+        std.os.Errno { code } => fail SocketFailure.step("open lookup pipe", code)
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    try { std.sys.Poll.register_fd(mut poller, reports.borrow(), Source.Lookup.token(), interest)? } catch {
+        e => fail .Steps { chain: [e.kind.message(), "register lookup pipe"] }
+    }
+    Lookups { reports, report_to: std.os.into_raw(move report_to) }
+}
+
+/// Starts looking up `host`. The answer comes out of `finished`.
+pub fn Lookups.start(
+    mut l: Lookups, host: str, port: u16, purpose: LookupPurpose, now_ms: u64,
+) needs { NetSys } {
+    if literal_ip(host) is .Some(ip) {
+        l.settle(purpose, host, .Ok([std.sys.SocketAddr.from_ip(ip, port)]))
+        return
+    }
+    try {
+        let job = start_lookup_thread(host, l.report_to)?
+        l.pending.push(PendingLookup {
+            job, purpose, host: host.clone(), port, deadline_ms: purpose.deadline_ms(now_ms)
+        })
+    } catch { why => l.settle(purpose, host, .Err(why)) }
+}
+
+/// The next lookup that has ended, in any way. Call it until it says `None`, when the poller reports
+/// `Source.Lookup` or `next_deadline` has passed.
+pub fn Lookups.finished(mut l: Lookups, now_ms: u64) -> Option<LookupResult> needs { NetSys } {
+    if l.settled.is_empty() {
+        l.collect_reports()
+        l.give_up_overdue(now_ms)
+    }
+    l.settled.try_remove(0)
+}
+
+/// When `finished` has something to say without the poller waking first. A past time means it has already.
+pub fn Lookups.next_deadline(l: Lookups) -> Option<u64> {
+    if !l.settled.is_empty() { return .Some(0) }
+    let soonest: Option<u64> = .None
+    for p in l.pending {
+        if p.deadline_ms is .Some(at) && at < (soonest ?? at + 1) { soonest = .Some(at) }
+    }
+    soonest
+}
+
+/// Stops listening for answers. Threads still running keep the pipe, which goes with the process.
+pub fn Lookups.close(move l: Lookups, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    let Lookups { reports, report_to, pending, abandoned, .. } = move l
+    std.sys.Poll.deregister_fd(mut poller, reports.borrow()) ?? ()
+    if pending.is_empty() && abandoned == 0 {
+        close_socket(move reports)
+        close_socket(std.os.from_raw(report_to))
+    } else {
+        let _ = std.os.into_raw(move reports)
+    }
+}
+
+priv fn Lookups.settle(
+    mut l: Lookups, purpose: LookupPurpose, host: str, move addresses: Result<Vec<std.sys.SocketAddr>, SocketFailure>,
+) {
+    l.settled.push(LookupResult { purpose, host: host.clone(), addresses })
+}
+
+/// Reads what threads have reported since the last call.
+priv fn Lookups.collect_reports(mut l: Lookups) needs { NetSys } {
+    loop {
+        let report: [u8; 16] = [0; 16]
+        // A report is written whole, so it is read whole.
+        let n = try { l.reports.read(mut report)? } catch { std.os.Errno { .. } => 0 }
+        if n != report.len { return }
+        let job = std.bytes.load_u64_le(report, 0)
+        let answer = take_answer(job, std.bytes.load_i32_le(report, 8), std.bytes.load_i32_le(report, 12))
+        let .Some(i) = l.pending.find_index { p => p.job == job } else {
+            l.abandoned -= 1
+            continue
+        }
+        if l.pending.try_remove(i) is .Some(p) {
+            let addresses: Result<Vec<std.sys.SocketAddr>, SocketFailure> = match move answer {
+                .Ok(found) => .Ok(found.map { a => a.with_port(p.port) })
+                .Err(why) => .Err(why)
+            }
+            l.settle(p.purpose, p.host, move addresses)
+        }
+    }
+}
+
+priv fn Lookups.give_up_overdue(mut l: Lookups, now_ms: u64) {
+    let i: u64 = 0
+    while i < l.pending.len() {
+        if (l.pending[i].deadline_ms ?? now_ms + 1) > now_ms { i += 1; continue }
+        if l.pending.try_remove(i) is .Some(p) {
+            l.abandoned += 1
+            l.settle(p.purpose, p.host, .Err(.TimedOut { after_ms: LOOKUP_TIMEOUT_MS }))
+        }
+    }
+}
+
+/// A host that is an address already needs no lookup.
+priv fn literal_ip(host: str) -> Option<std.sys.IpAddr> {
+    try { .Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => .None }
+}

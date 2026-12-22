@@ -1,0 +1,11 @@
+namespace srtla_send
+
+test "the closest name wins and distant ones are not suggested" {
+    assert closest_name("enhancd", ["classic", "enhanced"]) == .Some("enhanced")
+    assert closest_name("fastest", ["classic", "enhanced"]) is .None
+    assert closest_name("", ["classic"]) is .None
+}
+
+test "the later of two equally close names wins" {
+    assert closest_name("abcx", ["abcd", "abce"]) == .Some("abce")
+}

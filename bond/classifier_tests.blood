@@ -1,0 +1,158 @@
+namespace bond
+
+/// Two links with these rates and round trips.
+fn weighed_links(bps: [f64; 2], rtt_ms: [f64; 2]) -> Vec<Link> {
+    let links = test_links(2, 1_000_000)
+    for i in 0..2u64 {
+        links[i].bitrate.current_bitrate_bps = bps[i]
+        settle_rtt(mut links[i], rtt_ms[i])
+    }
+    links
+}
+
+fn settle_rtt(mut l: Link, rtt_ms: f64) {
+    for _ in 0..16u64 { l.rtt.kalman_rtt.update(rtt_ms) }
+}
+
+/// One link carrying the stream and one, second, with a share far too small.
+fn starved_pair() -> Vec<Link> { weighed_links([1_000_000.0, 10_000.0], [50.0, 50.0]) }
+
+/// Runs one tick and returns the verdict on the second link.
+fn second_verdict(mut f: WeakLinkFilter, links: [Link], latency_ms: u32) -> WeakReason {
+    let seen = f.classify(links, latency_ms).per_link[1]
+    assert seen.weak == (seen.reason != .Healthy)
+    seen.reason
+}
+
+fn skip_ticks(mut f: WeakLinkFilter, links: [Link], count: u32) {
+    for _ in 0..count { f.classify(links, 0) }
+}
+
+fn weak_backoff(f: WeakLinkFilter, l: Link) -> u32 {
+    (f.state.get_cloned(l.conn_id) ?? LinkFilterState {}).probation_backoff
+}
+
+test "the tiers are fixed parts of the budget up to their caps" {
+    assert weak_delay_tiers(1_000) == [400, 500, 600]
+    assert weak_delay_tiers(10_000) == [2_500, 2_500, 5_000]
+}
+
+test "without a declared buffer the budget follows the slowest link between bounds" {
+    assert weak_budget_ms(0, 50) == 500
+    assert weak_budget_ms(0, 500) == 1_500
+    assert weak_budget_ms(0, 2_000) == 5_000
+}
+
+test "a declared buffer decides the budget, whatever the round trips are" {
+    assert weak_budget_ms(4_000, 200) == 8_000
+    assert weak_budget_ms(10, 200) == 500
+    assert weak_budget_ms(u16.MAX.to_u32(), 200) == 20_000
+}
+
+test "the bar is the tightest tier that carries most of the traffic" {
+    let tiers: [u32; 3] = [100, 200, 300]
+    assert weak_pick_tier(1_000.0, [900.0, 950.0, 1_000.0], tiers) == 100
+    assert weak_pick_tier(1_000.0, [100.0, 900.0, 1_000.0], tiers) == 200
+    assert weak_pick_tier(1_000.0, [0.0, 0.0, 100.0], tiers) == 300
+    assert weak_pick_tier(1_000.0, [600.0, 700.0, 1_000.0], tiers) == 100
+    assert weak_pick_tier(1_000.0, [300.0, 600.0, 1_000.0], tiers) == 200
+    assert weak_pick_tier(1_000.0, [300.0, 400.0, 1_000.0], tiers) == 300
+}
+
+test "too little traffic judges nobody and forgets old verdicts" {
+    let f = WeakLinkFilter.new()
+    let none = f.classify([], 0)
+    assert none.selected_delay_ms == 0 && none.per_link.is_empty()
+
+    let links = weighed_links([1_000_000.0, 10_000.0], [50.0, 50.0])
+    assert second_verdict(mut f, links, 0) == .LowShare
+    links[0].bitrate.current_bitrate_bps = 80_000.0
+    let idle = f.classify(links, 0)
+    assert idle.per_link[1].reason == .Bypassed && !idle.per_link[1].weak
+    assert f.state.is_empty()
+}
+
+test "a silent link is weak and a disconnected one is not judged" {
+    let f = WeakLinkFilter.new()
+    let links = weighed_links([1_000_000.0, 0.0], [50.0, 50.0])
+    assert second_verdict(mut f, links, 0) == .NoTraffic
+    links[1].connected = false
+    assert second_verdict(mut f, links, 0) == .Healthy
+}
+
+test "a weak link has to earn far more than it lost to recover" {
+    let f = WeakLinkFilter.new()
+    let links = weighed_links([880.0 * 1_000.0, 120.0 * 1_000.0], [50.0, 50.0])
+    assert second_verdict(mut f, links, 0) == .LowShare
+    links[0].bitrate.current_bitrate_bps = 640_000.0
+    links[1].bitrate.current_bitrate_bps = 360_000.0
+    assert second_verdict(mut f, links, 0) == .LowShare
+    links[0].bitrate.current_bitrate_bps = 620_000.0
+    links[1].bitrate.current_bitrate_bps = 380_000.0
+    assert second_verdict(mut f, links, 0) == .Healthy
+    links[0].bitrate.current_bitrate_bps = 870_000.0
+    links[1].bitrate.current_bitrate_bps = 130_000.0
+    assert second_verdict(mut f, links, 0) == .Healthy
+}
+
+test "a link is late against the buffer the far end has, not against a guess" {
+    let links = weighed_links([1_000_000.0, 1_000_000.0], [50.0, 900.0])
+    for (latency_ms, expected) in [(0u32, WeakReason.Healthy), (500, .HighRtt), (4_000, .Healthy)] {
+        let f = WeakLinkFilter.new()
+        for _ in 0..=WEAK_SUSTAIN_TICKS { f.classify(links, latency_ms) }
+        assert second_verdict(mut f, links, latency_ms) == expected
+    }
+}
+
+test "a starved link stays weak until it is put on trial" {
+    let links = starved_pair()
+    let f = WeakLinkFilter.new()
+    for _ in 0..WEAK_PROBATION_INTERVAL_TICKS { assert second_verdict(mut f, links, 0) == .LowShare }
+    for _ in 0..WEAK_PROBATION_WINDOW_TICKS { assert second_verdict(mut f, links, 0) == .Healthy }
+    assert second_verdict(mut f, links, 0) == .LowShare
+}
+
+test "lateness ends a trial for good, and a single late tick does not" {
+    let links = starved_pair()
+    let f = WeakLinkFilter.new()
+    skip_ticks(mut f, links, WEAK_PROBATION_INTERVAL_TICKS)
+    assert second_verdict(mut f, links, 0) == .Healthy
+    settle_rtt(mut links[1], 3_000.0)
+    assert second_verdict(mut f, links, 0) == .Healthy
+    for _ in 0..=WEAK_PROBATION_WINDOW_TICKS { assert second_verdict(mut f, links, 0) == .HighRtt }
+    assert weak_backoff(f, links[1]) == 2
+}
+
+test "the wait between trials doubles up to a limit" {
+    assert weak_probation_backoff_next(0) == 2
+    assert weak_probation_backoff_next(1) == 2
+    assert weak_probation_backoff_next(2) == 4
+    assert weak_probation_backoff_next(8) == 16
+    assert weak_probation_backoff_next(16) == 16
+}
+
+test "a second trial comes after twice the wait" {
+    let links = starved_pair()
+    let f = WeakLinkFilter.new()
+    skip_ticks(mut f, links, WEAK_PROBATION_INTERVAL_TICKS + WEAK_PROBATION_WINDOW_TICKS)
+    for _ in 0..2 * WEAK_PROBATION_INTERVAL_TICKS { assert second_verdict(mut f, links, 0) == .LowShare }
+    assert second_verdict(mut f, links, 0) == .Healthy
+}
+
+test "a link that recovers starts over with a short wait" {
+    let links = starved_pair()
+    let f = WeakLinkFilter.new()
+    skip_ticks(mut f, links, WEAK_PROBATION_INTERVAL_TICKS + WEAK_PROBATION_WINDOW_TICKS)
+    assert weak_backoff(f, links[1]) == 2
+    links[1].bitrate.current_bitrate_bps = 900_000.0
+    assert second_verdict(mut f, links, 0) == .Healthy
+    assert weak_backoff(f, links[1]) == 1
+}
+
+test "a late link is never put on trial" {
+    let links = starved_pair()
+    settle_rtt(mut links[1], 3_000.0)
+    let f = WeakLinkFilter.new()
+    assert second_verdict(mut f, links, 0) == .LowShare
+    for _ in 1..2 * WEAK_PROBATION_INTERVAL_TICKS { assert second_verdict(mut f, links, 0) == .HighRtt }
+}

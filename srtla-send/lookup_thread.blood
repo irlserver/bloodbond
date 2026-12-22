@@ -1,0 +1,119 @@
+/// One `getaddrinfo` call on a thread of its own, with everything it touches in memory C owns.
+///
+/// The thread runs outside the runtime, so its body only makes C calls on that memory. It ends with a report on the
+/// pipe, and from then on the memory is the reader's.
+namespace srtla_send
+
+/// The C calls a lookup makes.
+priv shareable extern service LookupSys {
+    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
+    fn free(at: u64) = "free"
+    fn copy_in(to: u64, @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn pipe(mut ends: PipeEnds) -> i32 fails { std.os.Errno } = "pipe"
+    fn write(fd: i32, report: LookupReport, n: std.ffi.CSize) -> i64 fails { std.os.Errno } = "write"
+    fn getaddrinfo(host: u64, service: u64, hints: u64, found: u64) -> i32 = "getaddrinfo"
+    fn freeaddrinfo(found: u64) = "freeaddrinfo"
+    fn gai_strerror(code: i32) -> u64 = "gai_strerror"
+    /// Answers the errno itself.
+    fn pthread_create(
+        mut thread: ThreadId, attributes: u64, body: std.ffi.CFn<fn(u64) -> u64>, argument: u64,
+    ) -> i32 = "pthread_create"
+    fn pthread_detach(thread: u64) -> i32 = "pthread_detach"
+    @c_symbol("srtla_send_lookup_body")
+    fn lookup_body() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+@repr(C) @derive(Copy)
+priv struct PipeEnds { read: i32 = -1, write: i32 = -1 }
+
+@repr(C) @derive(Copy)
+priv struct ThreadId { raw: u64 = 0 }
+
+/// What a finished thread writes to the pipe. Small enough that the kernel never splits it.
+@repr(C) @derive(Copy)
+priv struct LookupReport { job: u64, code: i32, errno: i32 }
+
+// A job in memory: the hints (a `struct addrinfo`), where the answer's address goes, the pipe, then the host.
+priv const JOB_FOUND: u64 = 48
+priv const JOB_PIPE: u64 = 56
+priv const JOB_HOST: u64 = 64
+
+priv const EAI_SYSTEM_CODE: i32 = if std.os.linux() { -11 } else { 11 }
+
+/// Starts the thread and answers the address its report will carry.
+priv fn start_lookup_thread(
+    host: str, report_to: i32,
+) -> u64 needs { NetSys } fails { SocketFailure } {
+    if host.contains("\0") {
+        fail .Steps { chain: ["file name contained an unexpected NUL byte", "dns lookup"] }
+    }
+    let job = new_lookup_job(host, report_to)?
+    let thread = ThreadId {}
+    let code = LookupSys.pthread_create(mut thread, 0, LookupSys.lookup_body(), job)
+    if code != 0 {
+        LookupSys.free(job)
+        fail SocketFailure.step("dns lookup", code)
+    }
+    let _ = LookupSys.pthread_detach(thread.raw)
+    job
+}
+
+priv fn new_lookup_job(host: str, report_to: i32) -> u64 needs { NetSys } fails { SocketFailure } {
+    let bytes: Vec<u8> = Vec.filled(JOB_HOST, 0)
+    std.bytes.store_u32_le_slice(mut bytes, 8, std.os.SOCK_STREAM.to_u32())
+    std.bytes.store_u32_le_slice(mut bytes, JOB_PIPE, report_to.to_u32())
+    for b in std.bytes.of_str(host) { bytes.push(b) }
+    bytes.push(0)
+    let n = std.ffi.CSize.from_u64(bytes.len())
+    let job = LookupSys.calloc(n, std.ffi.CSize.from_u64(1))
+    if job == 0 { fail SocketFailure.step("dns lookup", std.os.ENOMEM) }
+    let _ = LookupSys.copy_in(job, bytes, n)
+    job
+}
+
+@c_fn("srtla_send_lookup_body")
+pub fn lookup_body(job: u64) -> u64 {
+    provide { CMemory, LookupSys } {
+        let code = LookupSys.getaddrinfo(job + JOB_HOST, 0, job, job + JOB_FOUND)
+        let report = LookupReport { job, code, errno: last_errno() }
+        let pipe: [u8; 4] = [0; 4]
+        copy_from_c(mut pipe, job + JOB_PIPE)
+        loop {
+            let interrupted = try {
+                let _ = LookupSys.write(std.bytes.load_i32_le(pipe, 0), report, std.ffi.CSize.from_u64(16))?
+                false
+            } catch { std.os.Errno { code: why } => why == std.os.EINTR }
+            if !interrupted { break }
+        }
+    }
+    0
+}
+
+/// Reads a finished job's addresses, with port 0, and frees it.
+priv fn take_answer(
+    job: u64, code: i32, errno: i32,
+) -> Result<Vec<std.sys.SocketAddr>, SocketFailure> needs { NetSys } {
+    defer LookupSys.free(job)
+    if code != 0 {
+        let why = if code == EAI_SYSTEM_CODE {
+            os_error_text(errno)
+        } else {
+            "failed to lookup address information: ${text_from_c(LookupSys.gai_strerror(code))}"
+        }
+        return .Err(.Steps { chain: [why, "dns lookup"] })
+    }
+    let head: [u8; 8] = [0; 8]
+    copy_from_c(mut head, job + JOB_FOUND)
+    let found = std.bytes.load_u64_le(head, 0)
+    defer { if found != 0 { LookupSys.freeaddrinfo(found) } }
+    let addresses: Vec<std.sys.SocketAddr> = []
+    let at = found
+    while at != 0 {
+        let node: [u8; 48] = [0; 48]
+        copy_from_c(mut node, at)
+        let sockaddr = std.bytes.load_u64_le(node, if std.os.linux() { 24 } else { 32 })
+        if socket_addr_from_c(sockaddr) is .Some(a) { addresses.push(a) }
+        at = std.bytes.load_u64_le(node, 40)
+    }
+    .Ok(addresses)
+}

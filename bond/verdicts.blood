@@ -1,0 +1,21 @@
+/// Stamps the once-a-second verdicts onto the links, where selection reads them.
+namespace bond
+
+/// A link neither classifier knows is treated as healthy and uncapped.
+pub fn apply_verdicts(mut links: [Link], weak: ClassificationResult, caps: Map<u64, LinkCcSnapshot>) {
+    for i in 0..links.len() {
+        let id = links[i].conn_id
+        let signals = TickSignals {}
+        for entry in weak.per_link {
+            if entry.conn_id != id { continue }
+            signals.weak = entry.weak
+            signals.weak_for_delay = entry.reason.is_delay()
+        }
+        if caps.get_view(id) is .Some(cap) {
+            signals.cc_backing_off = cap.state == .BackingOff
+            signals.cc_target_bps = cap.target_bps
+            signals.loss_degraded = cap.loss_degraded
+        }
+        links[i].apply_tick_signals(signals)
+    }
+}

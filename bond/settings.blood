@@ -1,0 +1,94 @@
+/// What an operator can change, and the thresholds the scheduler works with.
+namespace bond
+
+/// How the link for each packet is picked.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Window over packets in flight and nothing else, as the original C sender does.
+    Classic
+    /// Capacity weighted by how each link has behaved.
+    Enhanced
+}
+
+/// The name used on the command line, in JSON and in logs.
+pub fn Mode.name(m: Mode) -> str {
+    match m { .Classic => "classic", .Enhanced => "enhanced" }
+}
+
+pub fn Mode.from_name(name: str) -> Option<Mode> {
+    if name == "classic" { .Some(.Classic) } else if name == "enhanced" { .Some(.Enhanced) } else { .None }
+}
+
+@inline
+pub fn Mode.is_classic(m: Mode) -> bool { m is .Classic }
+
+/// Backlog at which a link becomes a stall candidate.
+pub const STALL_MIN_IN_FLIGHT_PACKETS: i32 = 32
+/// Packets a receiver takes in on one link before it answers with an SRTLA ACK.
+pub const RECEIVER_ACK_INTERVAL_PACKETS: u32 = 10
+/// Payload packets without proof of delivery that make a link a stall candidate at any backlog.
+///
+/// The backlog cannot expose a dead path at moderate rates, because ACKs and NAKs that arrive over
+/// healthy links empty its packet log. Five ACK intervals is far enough that a live link has to lose
+/// a keepalive echo and several ACKs in a row to reach it.
+pub const STALL_MIN_UNPROVEN_SENDS: u32 = 50
+/// Shortest staleness for that condition: one keepalive period and half of the next.
+pub const STALL_UNPROVEN_STALE_FLOOR_MS: u64 = 1_500
+/// Round trips a burst of unproven sends gets to draw an answer, and the shortest such wait.
+pub const STALL_UNPROVEN_FEEDBACK_RTT_MULT: u64 = 2
+pub const STALL_UNPROVEN_FEEDBACK_FLOOR_MS: u64 = 100
+/// Longest a link's delivery proof may age before the link counts as stalled. The window in use is
+/// `STALL_STALE_RTT_MULT` round trips, between the floor below and this.
+pub const STALL_ACK_STALE_MS: u64 = 3_000
+pub const STALL_STALE_RTT_MULT: u64 = 4
+/// Above the 400 to 800 ms pauses that are routine on cellular links.
+pub const STALL_STALE_FLOOR_MS: u64 = 1_000
+/// Shortest freshness window for a link that is waiting to rejoin. Its only steady proof is a
+/// keepalive echo each second, which a window of one second would always just miss.
+pub const STALL_REJOIN_PROOF_FLOOR_MS: u64 = 1_500
+/// Staleness windows of unbroken proof a link needs before it rejoins.
+pub const STALL_REJOIN_DWELL_MULT: u64 = 2
+/// Most a repeatedly failing link's dwell is multiplied by.
+pub const STALL_REJOIN_BACKOFF_MAX: u32 = 16
+/// Staleness windows a rejoin has to last to count as having held.
+pub const STALL_REJOIN_PROBATION_MULT: u64 = 3
+/// Unanswered probes at which old ones start to expire, and the age at which they do.
+pub const PROBE_LOG_SOFT_CAP: u64 = 128
+pub const PROBE_LOG_MAX_AGE_MS: u64 = 10_000
+/// Share of its score a link that rejoins starts from.
+pub const STALL_REJOIN_RAMP_FLOOR: f64 = 0.05
+/// One in this many data packets is copied onto each link that is held out.
+pub const STALL_PROBE_ONE_IN_N: u32 = 100
+/// Round trips of total silence that pull a loaded link, and the shortest such silence.
+pub const SILENCE_PULL_FLOOR_MS: u64 = 250
+pub const SILENCE_PULL_RTT_MULT: u64 = 2
+pub const CONN_TIMEOUT_MS_MIN: u64 = 1_000
+pub const CONN_TIMEOUT_MS_MAX: u64 = 60_000
+
+/// The settings one packet is scheduled with.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub mode: Mode = .Enhanced
+    pub quality_enabled: bool = true
+    /// Whether to skip a link whose delivery proof has gone stale while a healthier one can carry.
+    pub stall_deselect: bool = true
+    pub stall_min_in_flight: i32 = STALL_MIN_IN_FLIGHT_PACKETS
+    pub stall_ack_stale_ms: u64 = STALL_ACK_STALE_MS
+    /// Silence after which a link is torn down and registered again.
+    pub conn_timeout_ms: u64 = wire.CONN_TIMEOUT_MS
+    /// How long the far end holds a packet before delivering it, read off its handshake. 0 is not
+    /// known.
+    pub negotiated_latency_ms: u32 = 0
+}
+
+/// Whether quality scoring applies. Classic mode never uses it.
+@inline
+pub fn Settings.scores_quality(s: Settings) -> bool {
+    s.quality_enabled && !s.mode.is_classic()
+}
+
+/// Stores the silence that tears a link down, kept between its bounds, and returns what was stored.
+pub fn Settings.set_conn_timeout(mut s: Settings, ms: u64) -> u64 {
+    s.conn_timeout_ms = std.num.clamp(ms, CONN_TIMEOUT_MS_MIN, CONN_TIMEOUT_MS_MAX)
+    s.conn_timeout_ms
+}

@@ -1,0 +1,117 @@
+/// Reading a JSON-RPC request.
+namespace srtla_send
+
+pub struct RpcRequest {
+    /// What `jsonrpc` says.
+    pub version: str
+    pub method: str
+    pub params: Json
+    /// `.None` makes the request a notification, which gets no answer. A `null` id reads as none.
+    pub id: Option<Json>
+}
+
+priv const RPC_REQUEST_SHAPE: str = "struct Request"
+/// Containers that may be open at once, the request itself included.
+priv const JSON_MAX_NESTING: u64 = 127
+
+/// Reads the request in `line`. Members nobody asked for are checked and skipped.
+///
+/// A list of the four members in declaration order is a request too, because clients could always
+/// send one.
+pub fn read_rpc_request(line: str) -> RpcRequest fails { JsonError } {
+    let r = JsonReader { text: line }
+    let .Some(c) = r.skip_space() else { fail r.ahead(EOF_IN_VALUE) }
+    let request = match c {
+        '{' => r.request_object()?
+        '[' => r.request_list()?
+        _ => fail r.wrong_type(RPC_REQUEST_SHAPE)?
+    }
+    if r.skip_space() is .Some { fail r.ahead("trailing characters") }
+    request
+}
+
+priv fn JsonReader.request_object(mut r: JsonReader) -> RpcRequest fails { JsonError } {
+    let version: Option<str> = .None
+    let method: Option<str> = .None
+    let params: Option<Json> = .None
+    let id: Option<Json> = .None
+    r.at += 1
+    let first = true
+    while r.has_key(first)? {
+        first = false
+        let key = r.string()?
+        let repeated = match key {
+            "jsonrpc" => version is .Some
+            "method" => method is .Some
+            "params" => params is .Some
+            "id" => id is .Some
+            _ => false
+        }
+        if repeated {
+            let _ = r.skip_space()
+            if r.peek_byte() == '}' { r.at += 1 }
+            fail r.behind("duplicate field `$key`")
+        }
+        r.colon()?
+        match key {
+            "jsonrpc" => version = .Some(r.expect_string()?)
+            "method" => method = .Some(r.expect_string()?)
+            "params" => params = .Some(r.value(JSON_MAX_NESTING - 1)?)
+            "id" => id = .Some(r.value(JSON_MAX_NESTING - 1)?)
+            _ => r.skip_value()?
+        }
+    }
+    let .Some(version) = move version else { fail r.behind("missing field `jsonrpc`") }
+    let .Some(method) = move method else { fail r.behind("missing field `method`") }
+    RpcRequest { version, method, params: params ?? .Null, id: present_id(move id) }
+}
+
+priv fn JsonReader.request_list(mut r: JsonReader) -> RpcRequest fails { JsonError } {
+    r.at += 1
+    if !r.has_item(true)? { fail r.behind("invalid length 0, expected $RPC_REQUEST_SHAPE with 4 elements") }
+    let version = r.expect_string()?
+    if !r.has_item(false)? { fail r.behind("invalid length 1, expected $RPC_REQUEST_SHAPE with 4 elements") }
+    let request = RpcRequest { version, method: r.expect_string()?, params: .Null, id: .None }
+    if !r.has_item(false)? { return request }
+    request.params = r.value(JSON_MAX_NESTING - 1)?
+    if !r.has_item(false)? { return request }
+    request.id = present_id(.Some(r.value(JSON_MAX_NESTING - 1)?))
+    let .Some(c) = r.skip_space() else { fail r.ahead(EOF_IN_LIST) }
+    if c == ',' {
+        r.at += 1
+        let ended = r.skip_space() == .Some(']')
+        fail r.ahead(if ended { "trailing comma" } else { "trailing characters" })
+    }
+    if c != ']' { fail r.ahead("trailing characters") }
+    r.at += 1
+    request
+}
+
+priv fn present_id(move id: Option<Json>) -> Option<Json> {
+    if id is .Some(.Null) { .None } else { id }
+}
+
+priv fn JsonReader.expect_string(mut r: JsonReader) -> str fails { JsonError } {
+    let .Some(c) = r.skip_space() else { fail r.ahead(EOF_IN_VALUE) }
+    if c != '"' { fail r.wrong_type("a string")? }
+    r.at += 1
+    r.string()?
+}
+
+/// The error for the value that comes next, which is not the `wanted` one. A malformed value fails
+/// with its own error. A list or an object is reported without being read.
+priv fn JsonReader.wrong_type(mut r: JsonReader, wanted: str) -> JsonError fails { JsonError } {
+    let found = match r.peek_byte() {
+        '[' => "sequence"
+        '{' => "map"
+        _ => match r.value(JSON_MAX_NESTING)? {
+            .Null | .List | .Object => "null"
+            .Bool(b) => "boolean `$b`"
+            .Uint(n) => "integer `$n`"
+            .Int(n) => "integer `$n`"
+            .Float(x) => "floating point `${json_f64(x)}`"
+            .Str(s) => "string ${debug_str(s)}"
+        }
+    }
+    r.behind("invalid type: $found, expected $wanted")
+}

@@ -1,0 +1,29 @@
+/// A log that keeps its lines, for tests of what is written.
+namespace bond
+
+priv service LogLines {
+    /// The lines since the last call, each as `level target: message`.
+    fn take_lines() -> Vec<str>
+}
+
+priv layer LogLinesKept: std.Log, LogLines {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        lines.with(|mut kept: Vec<str>| -> () { kept.push("${level.as_str()} $target: $msg") })
+    }
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+    fn take_lines() -> Vec<str> {
+        lines.with(|mut kept: Vec<str>| -> Vec<str> { std.mem.take(mut kept) })
+    }
+}

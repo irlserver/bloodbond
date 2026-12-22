@@ -1,0 +1,210 @@
+/// Reads the optional TOML config file. Its keys are the long option names with underscores.
+///
+/// A key this program does not know stops startup, so that a misspelled one cannot silently do
+/// nothing.
+namespace srtla_send
+
+priv const BYTE_ORDER_MARK: str = "\u{feff}"
+
+priv const CONFIG_KEYS: [str; 7] = [
+    "mode", "no_quality", "no_stall_deselect", "stall_min_in_flight", "stall_ack_stale_ms", "conn_timeout_ms"
+    "listen_addr"
+]
+
+/// What is wrong with a config file, showing the line it is on.
+pub struct ConfigError { pub text: str }
+
+/// The options set by the text of a config file.
+pub fn parse_config(text: str) -> Tuning fails { ConfigError } {
+    let tuning = Tuning {}
+    // Some editors put a byte order mark in front. Blanks of the same length keep every position.
+    let source = text.clone()
+    if text.starts_with(BYTE_ORDER_MARK) { source = "   ${text[BYTE_ORDER_MARK.len()..]}" }
+    try {
+        let values = toml.parse_with(source, .V1_0)?
+        for section in toml.parse_cst_bytes_with(source, .V1_0)?.sections {
+            if section.kind != .Root {
+                let start = section.header_indent_span.end
+                let header = source[start..section.header_eol_span.start].trim_end()
+                let span = toml.Span { start, end: start + header.len() }
+                set_tuning(mut tuning, text, values, section.header_keys, span)?
+            }
+            for item in section.items {
+                if item is .Entry(entry) { set_tuning(mut tuning, text, values, entry.keys, entry.value_span)? }
+            }
+        }
+    } catch {
+        toml.Error { offset, msg, .. } => fail config_syntax_error(text, offset, msg)
+        ConfigError { text: problem } => fail ConfigError { text: problem }
+    }
+    tuning
+}
+
+/// Stores the option `path` names. `at` is where its value stands in the text.
+priv fn set_tuning(
+    mut t: Tuning, text: str, values: toml.Value, path: [toml.KeySegment], at: toml.Span,
+) fails { ConfigError } {
+    let key = path[0]
+    let .Some(v) = values.get(key.name) else { return }
+    // `mode.x = 1` makes a table of `mode`, and the key is the only place that shows it.
+    let span = if path.len() > 1 { key.span } else { at }
+    try {
+        match key.name {
+            "mode" => t.mode = .Some(mode_setting(v)?)
+            "no_quality" => t.no_quality = .Some(bool_setting(v)?)
+            "no_stall_deselect" => t.no_stall_deselect = .Some(bool_setting(v)?)
+            "stall_min_in_flight" => {
+                let n = integer_setting(v, "i32", std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?
+                t.stall_min_in_flight = .Some(n.to_i32())
+            }
+            "stall_ack_stale_ms" => t.stall_ack_stale_ms = .Some(millis_setting(v)?)
+            "conn_timeout_ms" => t.conn_timeout_ms = .Some(millis_setting(v)?)
+            "listen_addr" => t.listen_addr = .Some(address_setting(v)?)
+            _ => {
+                let known = std.text.join([k.clone() for k in CONFIG_KEYS], "`, `")
+                let problem = "unknown field `${key.name}`, expected one of `$known`"
+                fail config_error(text, key.span.start, key.span.end, problem)
+            }
+        }
+    } catch {
+        BadSetting { reason } => fail config_error(text, span.start, span.end, reason)
+        ConfigError { text: problem } => fail ConfigError { text: problem }
+    }
+}
+
+priv struct BadSetting { reason: str }
+
+priv fn mode_setting(v: toml.Value) -> bond.Mode fails { BadSetting } {
+    let .Str(name) = v else { fail wrong_setting_type(v, "a string") }
+    bond.Mode.from_name(name) ?? fail BadSetting { reason: "invalid mode '$name': use classic or enhanced" }
+}
+
+priv fn bool_setting(v: toml.Value) -> bool fails { BadSetting } {
+    let .Bool(b) = v else { fail wrong_setting_type(v, "a boolean") }
+    b
+}
+
+priv fn integer_setting(v: toml.Value, type_name: str, low: i64, high: i64) -> i64 fails { BadSetting } {
+    let .Int(n) = v else { fail wrong_setting_type(v, type_name) }
+    if n < low || n > high { fail BadSetting { reason: "invalid value: integer `$n`, expected $type_name" } }
+    n
+}
+
+priv fn millis_setting(v: toml.Value) -> u64 fails { BadSetting } {
+    integer_setting(v, "u64", 0, std.i64.MAX)?.to_u64()
+}
+
+priv fn address_setting(v: toml.Value) -> std.sys.IpAddr fails { BadSetting } {
+    let .Str(address) = v else { fail wrong_setting_type(v, "IP address") }
+    std.sys.IpAddr.parse(address) ?? fail BadSetting { reason: "invalid IP address syntax" }
+}
+
+priv fn wrong_setting_type(v: toml.Value, wanted: str) -> BadSetting {
+    let found = match v {
+        .Str(s) => "string ${std.text.fmt_quoted(s)}"
+        .Int(n) => "integer `$n`"
+        .Float(x) => {
+            let digits = ""
+            digits.push_f64_shortest(x)
+            "floating point `$digits`"
+        }
+        .Bool(b) => "boolean `$b`"
+        .Array { .. } => "sequence"
+        .DateTime { .. } | .Table { .. } => "map"
+    }
+    BadSetting { reason: "invalid type: $found, expected $wanted" }
+}
+
+/// The complaint about text that is not TOML. The parser says `problem` about byte `at`; this puts the
+/// common mistakes in the words, and at the place, that people and scripts know from this program.
+priv fn config_syntax_error(text: str, at: u64, problem: str) -> ConfigError {
+    let in_header = text[config_line_start(text, at)..].trim_start().starts_with("[")
+    let (start, words) = match problem {
+        "expected a value" => (at, if at == text.len() {
+            ""
+        } else if text.byte(at) == '_' {
+            "invalid integer\nexpected leading digit"
+        } else {
+            "invalid string\nexpected `\"`, `'`"
+        })
+        "an underscore must sit between digits" => (at + 1, "invalid integer\nexpected digit")
+        "expected '=' after a key" => (at, "expected `.`, `=`")
+        "expected a newline after the statement" => {
+            (at, if in_header { "invalid table header\nexpected newline, `#`" } else { "expected newline, `#`" })
+        }
+        "a decimal integer cannot have a leading zero" => (at, "expected newline, `#`")
+        "expected a key" | "invalid character at the start of a key" => (at, "invalid key")
+        "duplicate key" => (at, "duplicate key `${toml_word_at(text, at)}` in document root")
+        "table is defined more than once" => {
+            (at - 1, "invalid table header\nduplicate key `${toml_word_at(text, at)}` in document root")
+        }
+        "cannot open a table under a plain value" if in_header => {
+            (at - 1, "invalid table header\nduplicate key `${toml_word_at(text, at)}` in document root")
+        }
+        "expected ']' to close the table header" => (at, "invalid table header\nexpected `.`, `]`")
+        "unterminated array" | "expected ',' or ']' in an array" => (at, "invalid array\nexpected `]`")
+        "unterminated inline table" | "inline tables must stay on one line and end with '}'" => {
+            (at, "invalid inline table\nexpected `}`")
+        }
+        "integer out of range for i64" => {
+            let from = at - toml_word_before(text, at).len()
+            let side = if text.byte(from) == '-' { "small" } else { "large" }
+            (from, "number too $side to fit in target type")
+        }
+        "control character in a string" | "unterminated string" => (at, config_string_error(text, at))
+        "invalid escape in a string" => {
+            (at + 1, "invalid escape sequence\nexpected `b`, `f`, `n`, `r`, `t`, `u`, `U`, `\\`, `\"`")
+        }
+        "a decimal point must be followed by a digit" => {
+            (at + 1, "invalid floating-point number\nexpected digit")
+        }
+        "invalid number" => (at, "invalid integer")
+        _ => (at, problem.clone())
+    }
+    let end = if start < text.len() { start + std.text.decode_char(text, start).len } else { start }
+    config_error(text, start, end, words)
+}
+
+/// The complaint about a string that goes wrong at byte `at`, which depends on how it was opened.
+priv fn config_string_error(text: str, at: u64) -> str {
+    let value_at = (text[..at].rfind("=") ?? 0) + 1
+    let value = text[value_at..].trim_start()
+    if value.starts_with("\"\"\"") { return "invalid multiline basic string" }
+    if value.starts_with("'''") { return "invalid multiline literal string" }
+    if value.starts_with("'") { "invalid literal string" } else { "invalid basic string" }
+}
+
+/// Shows the line that holds byte `start`, marks it up to `end`, and says what is wrong there.
+priv fn config_error(text: str, start: u64, end: u64, problem: str) -> ConfigError {
+    // An error at the end of the text belongs to its last line.
+    let at = text.floor_char_boundary(std.num.min(start, text.len().saturating_sub(1)))
+    let line_start = config_line_start(text, at)
+    let line_end = text.find_from("\n", line_start) ?? text.len()
+    let line = text[line_start..line_end]
+    let number = "${text[..at].count("\n") + 1}"
+    let column = std.text.char_count(text[line_start..at]) + if start > at { 1 } else { 0 }
+    let marks = std.num.max(1, std.num.min(end - start, line.len().saturating_sub(column)))
+    let gutter = " ".repeat(number.len() + 1)
+    let quoted = "$gutter|\n$number | $line\n$gutter|${" ".repeat(column + 1)}${"^".repeat(marks)}"
+    ConfigError { text: "TOML parse error at line $number, column ${column + 1}\n$quoted\n$problem\n" }
+}
+
+/// Where the line that holds byte `at` starts.
+priv fn config_line_start(text: str, at: u64) -> u64 {
+    let newline = text[..at].rfind("\n") ?? return 0
+    newline + 1
+}
+
+priv fn is_toml_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '+'
+}
+
+/// The bare key or number that starts at byte `at`.
+priv fn toml_word_at(text: str, at: u64) -> str {
+    text[at..text.skip_bytes(at, { b => is_toml_word_byte(b) })].clone()
+}
+
+/// The bare key or number that ends at byte `at`.
+priv fn toml_word_before(text: str, at: u64) -> str {
+    text[text.rskip_bytes(at, { b => is_toml_word_byte(b) })..at].clone()
+}

@@ -1,0 +1,269 @@
+/// Finds the weak links: those too late for the receiver, and those that carry too little.
+///
+/// Once a second every link is held against a delay budget and against its fair share of the traffic.
+/// The budget is cut into three tiers, and the tightest one that most of the traffic still meets is
+/// the bar. A weak link keeps a much smaller claim on the stream, and a late one gets none while
+/// another link can carry it.
+namespace bond
+
+/// Caps on the best and safe tiers, and on the slowest one.
+priv const WEAK_BEST_SAFE_TIER_CAP_MS: u32 = 2500
+priv const WEAK_MAX_TIER_CAP_MS: u32 = 5000
+
+/// The budget when the far end has not declared one: this many of the longest round trip, in bounds.
+priv const WEAK_BUDGET_RTT_MULT: f64 = 3.0
+priv const WEAK_MIN_BUDGET_MS: u32 = 500
+priv const WEAK_MAX_BUDGET_MS: u32 = 5000
+/// Most a declared budget may be. No round trip is believed past half of it, so it only bounds
+/// nonsense. `WEAK_MAX_BUDGET_MS` must not apply to a declared budget: every latency above 2.5 s would
+/// look the same.
+priv const WEAK_MAX_DECLARED_BUDGET_MS: u32 = 20_000
+
+/// Shares of the traffic, in permille, that decide which tier is the bar.
+priv const WEAK_TIER_MOST_PERMILLE: u64 = 850
+priv const WEAK_TIER_HALF_PERMILLE: u64 = 500
+
+/// Permille of a fair share below which a link becomes weak, and which it has to reach to recover.
+/// They lie far apart so that a marginal link does not flap.
+priv const WEAK_ENTER_FAIR_SHARE: u64 = 250
+priv const WEAK_LEAVE_FAIR_SHARE: u64 = 750
+
+/// With less traffic than this there is nothing to judge by.
+priv const WEAK_MIN_TOTAL_BPS: f64 = 100_000.0
+
+/// Ticks in a row a link has to be late before it counts, so that a one-second blip does not.
+priv const WEAK_SUSTAIN_TICKS: u32 = 2
+
+/// Ticks a link stays weak for its share before it is tried again. It cannot earn a share without
+/// traffic, so it would otherwise stay weak for good. A late link needs no trial: its round trip is
+/// measured without traffic.
+priv const WEAK_PROBATION_INTERVAL_TICKS: u32 = 15
+/// Ticks a trial lasts, during which the link counts as healthy.
+priv const WEAK_PROBATION_WINDOW_TICKS: u32 = 3
+/// Most the interval is multiplied by, which puts trials about four minutes apart.
+priv const WEAK_PROBATION_BACKOFF_MAX: u32 = 16
+
+/// Why a link is weak, or why it is not.
+@derive(Copy, Eq, Show)
+pub enum WeakReason {
+    Healthy
+    /// Its round trip exceeds the bar.
+    HighRtt
+    /// Its round trip still passes, but a queue is building.
+    QueueBuilding
+    /// It is connected and sent nothing.
+    NoTraffic
+    LowShare
+    /// There was too little traffic to judge any link.
+    Bypassed
+}
+
+/// Whether the link is late, rather than under-used. A late link must not carry packets of its own,
+/// because the receiver would stall on them. An under-used one has to, to earn its share back.
+@inline
+pub fn WeakReason.is_delay(r: WeakReason) -> bool { r is .HighRtt | .QueueBuilding }
+
+/// The name used in statistics.
+pub fn WeakReason.name(r: WeakReason) -> str {
+    match r {
+        .Healthy => "healthy"
+        .HighRtt => "high_rtt"
+        .QueueBuilding => "queue_building"
+        .NoTraffic => "no_traffic"
+        .LowShare => "low_share"
+        .Bypassed => "bypassed"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LinkClassification {
+    pub conn_id: u64
+    pub weak: bool = false
+    pub reason: WeakReason
+    /// Share of the total throughput, in permille.
+    pub share_permille: u32 = 0
+    /// What the share was held against, in permille.
+    pub threshold_permille: u32 = 0
+}
+
+/// One verdict for every link, in the order the links were given.
+pub struct ClassificationResult {
+    /// The bar for round trips. 0 when there was too little traffic to judge.
+    pub selected_delay_ms: u32 = 0
+    /// The budget it was cut from.
+    pub estimated_max_delay_ms: u32 = 0
+    pub per_link: Vec<LinkClassification>
+}
+
+@derive(Copy, Show)
+priv struct LinkFilterState {
+    weak: bool = false
+    /// Ticks in a row the link has been late.
+    late_streak: u32 = 0
+    /// Ticks in a row it has been weak for its share.
+    share_streak: u32 = 0
+    /// Ticks left of the current trial.
+    probation_ticks: u32 = 0
+    /// Multiplier on the wait before the next trial. 0 and 1 both mean once.
+    probation_backoff: u32 = 0
+}
+
+/// Remembers what it decided about each link, since a verdict depends on the ones before it.
+pub struct WeakLinkFilter {
+    priv state: Map<u64, LinkFilterState>
+}
+
+pub fn WeakLinkFilter.new() -> WeakLinkFilter { WeakLinkFilter { state: Map.new() } }
+
+/// Judges every link for this tick. `negotiated_latency_ms` is how long the far end holds a packet,
+/// or 0 when it has not said.
+pub fn WeakLinkFilter.classify(
+    mut f: WeakLinkFilter
+    links: [Link]
+    negotiated_latency_ms: u32
+) -> ClassificationResult {
+    let total_bps = 0.0
+    let longest_rtt_ms: u32 = 0
+    let connected: u64 = 0
+    for l in links {
+        if !l.connected { continue }
+        connected += 1
+        total_bps += l.bitrate.current_bitrate_bps
+        longest_rtt_ms = std.num.max(longest_rtt_ms, weak_rtt_ms(l))
+    }
+    if connected == 0 || total_bps < WEAK_MIN_TOTAL_BPS {
+        // Verdicts from before an idle spell say nothing about the traffic after it.
+        f.state.clear()
+        return ClassificationResult {
+            per_link: [LinkClassification { conn_id: l.conn_id, reason: .Bypassed } for l in links]
+        }
+    }
+
+    let budget_ms = weak_budget_ms(negotiated_latency_ms, longest_rtt_ms)
+    let tiers = weak_delay_tiers(budget_ms)
+    let carried: [f64; 3] = [0.0; 3]
+    for l in links {
+        if !l.connected { continue }
+        for t in 0..3u64 {
+            if weak_rtt_ms(l) <= tiers[t] { carried[t] = carried[t] + l.bitrate.current_bitrate_bps }
+        }
+    }
+    let bar_ms = weak_pick_tier(total_bps, carried, tiers)
+    let enter = (WEAK_ENTER_FAIR_SHARE / connected).to_u32()
+    let leave = (WEAK_LEAVE_FAIR_SHARE / connected).to_u32()
+
+    let per_link: Vec<LinkClassification> = Vec.with_capacity(links.len())
+    for l in links {
+        if !l.connected {
+            per_link.push(LinkClassification { conn_id: l.conn_id, reason: .Healthy })
+            continue
+        }
+        let s = f.state.get_cloned(l.conn_id) ?? LinkFilterState {}
+        let share = (l.bitrate.current_bitrate_bps * 1000.0 / total_bps).min(1000.0).to_u32()
+        let threshold = if s.weak { leave } else { enter }
+        let reason = s.judge(l, bar_ms, share < threshold)
+        f.state.insert(l.conn_id, s)
+        per_link.push(LinkClassification {
+            conn_id: l.conn_id, weak: s.weak, reason, share_permille: share, threshold_permille: threshold,
+        })
+    }
+    f.state.retain { id, _ => links.any { l => l.connected && l.conn_id == id } }
+    ClassificationResult { selected_delay_ms: bar_ms, estimated_max_delay_ms: budget_ms, per_link }
+}
+
+/// This tick's verdict on one link. `weak` in the state is set to match it.
+priv fn LinkFilterState.judge(mut s: LinkFilterState, l: Link, bar_ms: u32, share_low: bool) -> WeakReason {
+    let delay: WeakReason = if weak_rtt_ms(l) > bar_ms {
+        .HighRtt
+    } else if l.rtt.queue_building_suspected() {
+        .QueueBuilding
+    } else {
+        .Healthy
+    }
+    s.late_streak = if delay.is_delay() { s.late_streak.saturating_add(1) } else { 0 }
+    let late = s.late_streak >= WEAK_SUSTAIN_TICKS
+    let found: WeakReason = if late {
+        delay
+    } else if l.bitrate.current_bitrate_bps == 0.0 {
+        .NoTraffic
+    } else if share_low {
+        .LowShare
+    } else {
+        .Healthy
+    }
+    let reason = s.apply_probation(found)
+    s.weak = reason != .Healthy
+    reason
+}
+
+/// Overrides a verdict of low share while the link is on trial, and decides when the next trial is.
+///
+/// Lateness ends a trial at once: it shows that the link cannot carry the traffic it asked for.
+priv fn LinkFilterState.apply_probation(mut s: LinkFilterState, found: WeakReason) -> WeakReason {
+    if found.is_delay() {
+        s.probation_ticks = 0
+        s.share_streak = 0
+        return found
+    }
+    if s.probation_ticks > 0 {
+        s.probation_ticks -= 1
+        s.share_streak = 0
+        return .Healthy
+    }
+    if found is .Healthy {
+        s.share_streak = 0
+        s.probation_backoff = 1
+        return found
+    }
+    s.share_streak = s.share_streak.saturating_add(1)
+    if s.share_streak >= WEAK_PROBATION_INTERVAL_TICKS * std.num.max(s.probation_backoff, 1) {
+        s.share_streak = 0
+        s.probation_ticks = WEAK_PROBATION_WINDOW_TICKS
+        s.probation_backoff = weak_probation_backoff_next(s.probation_backoff)
+    }
+    found
+}
+
+/// The wait multiplier after one more trial. It doubles because an idle link always looks ready: its
+/// queue is empty and its round trip is short whatever it can carry. A link that keeps failing is
+/// still tried, only far enough apart that the stream does not pay for it.
+priv fn weak_probation_backoff_next(backoff: u32) -> u32 {
+    std.num.min(std.num.max(backoff, 1) * 2, WEAK_PROBATION_BACKOFF_MAX)
+}
+
+priv fn weak_rtt_ms(l: Link) -> u32 { l.rtt.smooth_rtt_ms().to_u32() }
+
+priv fn weak_estimated_budget_ms(longest_rtt_ms: u32) -> u32 {
+    std.num.clamp((longest_rtt_ms.to_f64() * WEAK_BUDGET_RTT_MULT).to_u32(), WEAK_MIN_BUDGET_MS, WEAK_MAX_BUDGET_MS)
+}
+
+/// The budget round trips are held against.
+///
+/// The latency the far end declared is preferred, because it is how long the receiver really waits.
+/// It is one way, so it is doubled. An estimate from the slowest link lets that link set its own bar.
+priv fn weak_budget_ms(negotiated_latency_ms: u32, longest_rtt_ms: u32) -> u32 {
+    if negotiated_latency_ms == 0 { return weak_estimated_budget_ms(longest_rtt_ms) }
+    std.num.clamp(negotiated_latency_ms.saturating_mul(2), WEAK_MIN_BUDGET_MS, WEAK_MAX_DECLARED_BUDGET_MS)
+}
+
+/// 40, 50 and 60 percent of the budget, each under its cap.
+priv fn weak_delay_tiers(budget_ms: u32) -> [u32; 3] {
+    [
+        std.num.min(budget_ms * 40 / 100, WEAK_BEST_SAFE_TIER_CAP_MS),
+        std.num.min(budget_ms * 50 / 100, WEAK_BEST_SAFE_TIER_CAP_MS),
+        std.num.min(budget_ms * 60 / 100, WEAK_MAX_TIER_CAP_MS),
+    ]
+}
+
+/// The bar: the tightest tier that carries more than 85 percent of the traffic. When only the slowest
+/// one does, half of the traffic is enough for a tighter one.
+priv fn weak_pick_tier(total_bps: f64, carried_bps: [f64; 3], tiers: [u32; 3]) -> u32 {
+    let share: [u64; 3] = [0; 3]
+    for t in 0..3u64 { share[t] = (carried_bps[t] * 1000.0 / total_bps).to_u64() }
+    if share[0] > WEAK_TIER_MOST_PERMILLE { return tiers[0] }
+    if share[1] > WEAK_TIER_MOST_PERMILLE { return tiers[1] }
+    if share[2] <= WEAK_TIER_MOST_PERMILLE { return tiers[2] }
+    if share[0] > WEAK_TIER_HALF_PERMILLE { return tiers[0] }
+    if share[1] > WEAK_TIER_HALF_PERMILLE { return tiers[1] }
+    tiers[2]
+}

@@ -1,0 +1,21 @@
+namespace srtla_send
+
+test "quoted text escapes what would not print" {
+    let cases: [(str, str)] = [
+        ("plain é 😀", r#""plain é 😀""#)
+        ("a\"b\\c\n\r\t\u{0}", r#""a\"b\\c\n\r\t\0""#)
+        ("\u{1}\u{7f}\u{85}\u{a0}", r#""\u{1}\u{7f}\u{85}\u{a0}""#)
+    ]
+    for (text, quoted) in cases { assert debug_str(text) == quoted }
+}
+
+test "white space of any alphabet is trimmed, and nothing else" {
+    assert trim_spaces(" \t\r\n\u{a0}a b\u{2003}\n") == "a b"
+    assert trim_spaces("\u{feff}a\u{200b}") == "\u{feff}a\u{200b}"
+    assert trim_spaces(" \n") == ""
+}
+
+test "an error of the system is given with its number" {
+    assert io_error_text(std.sys.io(.NotFound, "x")) == "No such file or directory (os error 2)"
+    assert io_error_text(std.sys.io(.Denied, "x")) == "Permission denied (os error 13)"
+}

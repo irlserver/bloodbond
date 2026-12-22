@@ -1,0 +1,98 @@
+namespace srtla_send
+
+/// The options in `line`, which is split at blanks and follows the four required arguments.
+priv fn typed_options(line: str) -> CliOptions needs { std.test.Asserts } {
+    let args: Vec<str> = ["5000", "rec.example", "5001", "ips.txt"]
+    for word in line.split(" ") { if !word.is_empty() { args.push(word.clone()) } }
+    match parse_args(args) {
+        .Run { options } => options
+        .Print { text } | .UsageError { text } => {
+            std.test.fail_msg("`$line` did not run: $text")
+            CliOptions {}
+        }
+    }
+}
+
+/// The complaint about `args`, or a note that there was none.
+priv fn usage_problem(args: [str]) -> str {
+    match parse_args(args) {
+        .UsageError { text } => text
+        .Run { .. } => "ran"
+        .Print { .. } => "printed"
+    }
+}
+
+test "the four arguments are enough" {
+    let o = typed_options("")
+    assert o.listen_port == 5000 && o.receiver_host == "rec.example"
+    assert o.receiver_port == 5001 && o.ips_file == "ips.txt"
+    assert o.tuning == Tuning {} && !o.no_rehome
+    assert o.config_file is .None && o.control_socket is .None
+}
+
+test "every option is read, with its value attached or apart" {
+    let o = typed_options("--mode classic --no-quality --no-stall-deselect --stall-min-in-flight=-3 "
+        .concat("--stall-ack-stale-ms 2000 --conn-timeout-ms=+8000 --listen-addr ::1 --no-rehome ")
+        .concat("--config a.toml --control-socket=/tmp/s --priority-bind 127.0.0.1:07 --metrics-bind [::1]:9"))
+    assert o.tuning == Tuning {
+        mode: .Some(.Classic), no_quality: .Some(true), no_stall_deselect: .Some(true)
+        stall_min_in_flight: .Some(-3), stall_ack_stale_ms: .Some(2000), conn_timeout_ms: .Some(8000)
+        listen_addr: .Some(std.sys.IpAddr.parse("::1")?)
+    }
+    assert o.no_rehome && o.config_file == .Some("a.toml") && o.control_socket == .Some("/tmp/s")
+    assert o.priority_bind == .Some(std.sys.SocketAddr.parse("127.0.0.1:7")?)
+    assert o.metrics_bind == .Some(std.sys.SocketAddr.parse("[::1]:9")?)
+}
+
+test "everything behind two dashes is an argument" {
+    assert parse_args(["--no-quality", "--", "1", "--host", "2", "-v"]) is .Run { options }
+        && options.receiver_host == "--host" && options.ips_file == "-v"
+}
+
+test "help and version print and stop" {
+    for flag in ["-h", "--help"] {
+        assert parse_args([flag.clone()]) is .Print { text } && text.contains("Usage: srtla_send [OPTIONS]")
+    }
+    for flag in ["-v", "--version"] {
+        assert parse_args([flag.clone()]) is .Print { text } && text == "${version_line()}\n"
+    }
+    // A bad argument ahead of the flag still counts.
+    assert usage_problem(["--nope", "--help"]).contains("unexpected argument '--nope'")
+}
+
+test "missing arguments are all listed" {
+    assert usage_problem(["5000", "host"]) == "error: the following required arguments were not provided:\n"
+        .concat("  <RECEIVER_PORT>\n  <IPS_FILE>\n\n")
+        .concat("Usage: srtla_send [OPTIONS] SRT_LISTEN_PORT SRTLA_HOST SRTLA_PORT BIND_IPS_FILE\n\n")
+        .concat("For more information, try '--help'.\n")
+}
+
+test "bad values say what is wrong with them" {
+    let port = usage_problem(["70000", "h", "1", "f"])
+    assert port.starts_with("error: invalid value '70000' for '[LOCAL_SRT_PORT]': 70000 is not in 0..=65535\n")
+    assert usage_problem(["", "h", "1", "f"]).contains("cannot parse integer from empty string")
+    assert usage_problem(["1x", "h", "1", "f"]).contains("invalid digit found in string")
+    assert usage_problem(["--conn-timeout-ms=-1"]).contains("invalid digit found in string")
+    assert usage_problem(["--stall-ack-stale-ms=18446744073709551616"])
+        .contains("number too large to fit in target type")
+    assert usage_problem(["--listen-addr=localhost"]).contains("invalid IP address syntax")
+    assert usage_problem(["--metrics-bind=9000"]).contains("invalid socket address syntax")
+    assert usage_problem(["--mode=clasic"]).contains("tip: a similar value exists: 'classic'")
+    assert usage_problem(["--mode"]).contains("a value is required for '--mode <MODE>' but none was supplied")
+}
+
+test "an argument out of place is reported before the bad value ahead of it" {
+    assert usage_problem(["bad-port", "--nope"]).contains("unexpected argument '--nope'")
+    assert usage_problem(["bad-port", "host"]).contains("invalid value 'bad-port'")
+}
+
+test "an option is given once" {
+    assert usage_problem(["--no-quality", "--no-quality"]).contains("'--no-quality' cannot be used multiple times")
+    assert usage_problem(["-vv"]).contains("cannot be used multiple times")
+}
+
+test "a misspelled option suggests the nearest one" {
+    assert usage_problem(["--confg", "a"]).contains("tip: a similar argument exists: '--config'")
+    assert usage_problem(["--zzz"]).contains("tip: to pass '--zzz' as a value, use '-- --zzz'")
+    assert usage_problem(["-x"]).contains("tip: to pass '-x' as a value, use '-- -x'")
+}

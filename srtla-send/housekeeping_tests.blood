@@ -1,0 +1,71 @@
+namespace srtla_send
+
+test "the outage is timed from when the last link was lost, and only then reported" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(false), .None)
+        // However long the process has been up before.
+        let lost = T0 + 50 * GLOBAL_TIMEOUT_MS
+        b.keep_alive(lost - 1)
+        b.tick(mut gate, mut outage, lost - 1)
+        b.kill(lost)
+        let _ = NetLogLines.take_net_lines()
+        for (now_ms, dead) in [(lost, false), (lost + GLOBAL_TIMEOUT_MS - 1_000, false), (lost + GLOBAL_TIMEOUT_MS + 1_000, true)] {
+            b.tick(mut gate, mut outage, now_ms)
+            assert outage == .Some(lost)
+            let lines = NetLogLines.take_net_lines()
+            assert logged(lines, "warning: no available connections")
+            assert logged(lines, "housekeeping failed: Failed to re-establish any connections") == dead
+        }
+        b.keep_alive(lost + 20_000)
+        b.tick(mut gate, mut outage, lost + 20_000)
+        assert outage == .None
+    }
+}
+
+test "with re-homing off a dead bond never asks" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(false), .None)
+        b.kill(T0)
+        b.tick(mut gate, mut outage, T0)
+        b.tick(mut gate, mut outage, T0 + 2 * GLOBAL_TIMEOUT_MS)
+        assert !gate.is_asking() && b.lookups.finished(T0) is .None
+    }
+}
+
+test "a timed-out link gets a new socket, registers on it and asks whether the receiver moved" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(false), .None)
+        b.keep_alive(T0)
+        b.uplinks.recover(0)
+        let (generation, pinned) = (b.uplinks.sockets[0].generation, b.uplinks.sockets[0].remote)
+        b.tick(mut gate, mut outage, T0 + 10_000)
+        assert b.uplinks.sockets[0].generation > generation && b.uplinks.sockets[0].remote == pinned
+        assert b.uplinks.index_of_socket(generation) == .None
+        assert b.arrived()? .any({ p => wire.is_reg2(p) })
+        let .Some(answer) = b.lookups.finished(T0) else { assert false; return }
+        assert answer.purpose == .Drift { pinned }
+    }
+}
+
+test "drift is reported once a minute for the whole bond and never moves a link" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let pinned = b.uplinks.sockets[0].remote
+        let _ = NetLogLines.take_net_lines()
+        for (now_ms, warned) in [(T0, true), (T0 + 59_999, false), (T0 + 60_000, true)] {
+            b.uplinks.note_drift_answer(pinned, .Ok([elsewhere(9)]), now_ms)
+            assert logged(NetLogLines.take_net_lines(), "receiver DNS drift: 127.0.0.1 no longer resolves to") == warned
+        }
+        b.uplinks.note_drift_answer(pinned, .Ok([]), T0 + 200_000)
+        b.uplinks.note_drift_answer(pinned, .Ok([elsewhere(9), pinned]), T0 + 200_000)
+        assert NetLogLines.take_net_lines().is_empty()
+        assert b.uplinks.pinned_remotes() == [pinned]
+    }
+}

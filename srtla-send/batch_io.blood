@@ -1,0 +1,229 @@
+/// Many datagrams per system call where the kernel has one for it (Linux), one at a time elsewhere.
+namespace srtla_send
+
+/// The most datagrams one receive or send call moves.
+pub const DATAGRAM_BATCH: u64 = 32
+
+@target(os: "linux")
+priv shareable extern service BatchSys {
+    fn recvmmsg(
+        fd: i32, @ptr mut messages: [MessageHeader], n: u32, flags: i32, timeout: u64,
+    ) -> i32 fails { std.os.Errno } = "recvmmsg"
+    fn sendmmsg(fd: i32, @ptr mut messages: [MessageHeader], n: u32, flags: i32) -> i32 fails { std.os.Errno } = "sendmmsg"
+}
+
+/// `struct mmsghdr` on 64-bit Linux: a `msghdr`, then how many bytes that message carried.
+@repr(C) @derive(Copy)
+priv struct MessageHeader {
+    name: u64 = 0
+    name_len: u32 = 0
+    name_pad: u32 = 0
+    parts: u64 = 0
+    part_count: u64 = 0
+    control: u64 = 0
+    control_len: u64 = 0
+    flags: i32 = 0
+    flags_pad: u32 = 0
+    len: u32 = 0
+    len_pad: u32 = 0
+}
+
+/// `struct iovec`.
+@repr(C) @derive(Copy)
+priv struct MessagePart { base: u64 = 0, len: u64 = 0 }
+
+/// What one `recvmmsg` or `sendmmsg` call points at. Empty where those calls don't exist.
+priv struct MessageTable {
+    headers: Vec<MessageHeader>
+    parts: Vec<MessagePart>
+    names: Vec<std.os.SockAddrIn>
+}
+
+fn MessageTable.new(names: u64) -> MessageTable {
+    if !std.os.linux() { return MessageTable { headers: [], parts: [], names: [] } }
+    let (blank, _) = std.os.sockaddr_encode(std.sys.SocketAddr.unspecified(0))
+    MessageTable {
+        headers: Vec.filled(DATAGRAM_BATCH, MessageHeader {})
+        parts: Vec.filled(DATAGRAM_BATCH, MessagePart {})
+        names: Vec.filled(names, blank)
+    }
+}
+
+/// Room for one batch of received datagrams, reused from call to call. A datagram longer than an MTU is cut to one.
+pub struct ReceiveBatch {
+    priv bytes: Vec<u8>
+    priv lengths: Vec<u64>
+    priv sources: Vec<std.sys.SocketAddr>
+    priv table: MessageTable
+}
+
+pub fn ReceiveBatch.new() -> ReceiveBatch {
+    ReceiveBatch {
+        bytes: Vec.filled(DATAGRAM_BATCH * wire.MTU, 0)
+        lengths: Vec.with_capacity(DATAGRAM_BATCH)
+        sources: Vec.with_capacity(DATAGRAM_BATCH)
+        table: MessageTable.new(DATAGRAM_BATCH)
+    }
+}
+
+/// How many datagrams the last receive brought.
+pub fn ReceiveBatch.len(b: ReceiveBatch) -> u64 { b.lengths.len() }
+
+/// Datagram `i`. It can be empty: UDP carries datagrams of no bytes.
+pub fn ReceiveBatch.packet(b: ReceiveBatch, i: u64) -> [u8] {
+    let at = i * wire.MTU
+    b.bytes[at..at + b.lengths[i]]
+}
+
+/// Who sent datagram `i`.
+pub fn ReceiveBatch.source(b: ReceiveBatch, i: u64) -> std.sys.SocketAddr { b.sources[i] }
+
+/// Takes up to a batch of waiting datagrams from the non-blocking `fd`, and says how many. 0 means none waited.
+fn ReceiveBatch.fill(mut b: ReceiveBatch, fd: std.os.Fd) -> u64 needs { NetSys } fails { SocketFailure } {
+    b.lengths.clear()
+    b.sources.clear()
+    if std.os.target() is .Linux { fill_by_table(mut b, fd)? } else { fill_one_by_one(mut b, fd)? }
+    b.lengths.len()
+}
+
+priv fn fill_one_by_one(mut b: ReceiveBatch, fd: std.os.Fd) needs { NetSys } fails { SocketFailure } {
+    while b.lengths.len() < DATAGRAM_BATCH {
+        let at = b.lengths.len() * wire.MTU
+        let got = try { std.os.recv_from_slice(fd, mut b.bytes[at..at + wire.MTU])? } catch {
+            std.os.Errno { code } => {
+                // What already arrived is handed over first. A lasting error shows again on the next call.
+                if code == std.os.EAGAIN || !b.lengths.is_empty() { return }
+                fail .Os { code }
+            }
+        }
+        b.lengths.push(got.len)
+        b.sources.push(got.addr)
+    }
+}
+
+priv fn fill_by_table(mut b: ReceiveBatch, fd: std.os.Fd) needs { NetSys } fails { SocketFailure } {
+    if !(std.os.target() is .Linux) { return }
+    let bytes_at = address_of(b.bytes)
+    let names_at = address_of_names(b.table.names)
+    let parts_at = address_of_parts(b.table.parts)
+    for i in 0..DATAGRAM_BATCH {
+        b.table.parts[i] = MessagePart { base: bytes_at + i * wire.MTU, len: wire.MTU }
+        b.table.headers[i] = MessageHeader {
+            name: names_at + i * SOCKET_NAME_SIZE, name_len: SOCKET_NAME_SIZE.to_u32()
+            parts: parts_at + i * MESSAGE_PART_SIZE, part_count: 1
+        }
+    }
+    let raw = fd.borrow().raw_fd()
+    let count = loop {
+        let got = try {
+            Option.Some(BatchSys.recvmmsg(raw, mut b.table.headers, DATAGRAM_BATCH.to_u32(), MSG_DONTWAIT_LINUX, 0)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { return }
+                if code != std.os.EINTR { fail .Os { code } }
+                .None
+            }
+        }
+        if got is .Some(n) { break n.to_u64() }
+    }
+    for i in 0..count {
+        let header = b.table.headers[i]
+        b.lengths.push(std.num.min(header.len.to_u64(), wire.MTU))
+        b.sources.push(try { std.os.sockaddr_decode(b.table.names[i], header.name_len)? } catch {
+            std.os.Errno { .. } => std.sys.SocketAddr.unspecified(0)
+        })
+    }
+}
+
+/// Sends every packet of `batch` to `to`, waiting whenever the socket is full.
+///
+/// A failure in the middle of a system call's worth ends that call early, so the packet that failed gets one more
+/// try before the failure counts. `on_sent` runs after each call that moved something.
+priv fn send_batch_to(
+    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Drained, mut table: MessageTable, on_sent: || -> (),
+) needs { NetSys } fails { SocketFailure } {
+    let total = batch.len()
+    let sent: u64 = 0
+    while sent < total {
+        let end = std.num.min(sent + DATAGRAM_BATCH, total)
+        let n = try {
+            if std.os.target() is .Linux {
+                send_by_table(fd, to, batch, sent, end, mut table)?
+            } else {
+                send_one_by_one(fd, to, batch, sent, end)?
+            }
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { fail .Batch { sent, total, code: .Some(code) } }
+                wait_writable(fd)
+                continue
+            }
+        }
+        if n == 0 { fail .Batch { sent, total, code: .None } }
+        on_sent()
+        sent += n
+    }
+}
+
+/// Sends packets `from..end` and says how many got away. Fails only when none did.
+priv fn send_one_by_one(
+    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Drained, from: u64, end: u64,
+) -> u64 needs { NetSys } fails { std.os.Errno } {
+    for i in from..end {
+        try { let _ = std.os.send_to(fd, to, batch.packet(i))? } catch {
+            std.os.Errno { code } => {
+                if i > from { return i - from }
+                fail std.os.Errno { code }
+            }
+        }
+    }
+    end - from
+}
+
+/// Sends packets `from..end`, at most a batch of them, in one call and says how many got away.
+priv fn send_by_table(
+    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Drained, from: u64, end: u64, mut table: MessageTable,
+) -> u64 needs { NetSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let (name, name_len) = std.os.sockaddr_encode(to)
+    table.names[0] = name
+    let name_at = address_of_names(table.names)
+    let parts_at = address_of_parts(table.parts)
+    for i in 0..end - from {
+        let packet = batch.packet(from + i)
+        table.parts[i] = MessagePart { base: address_of(packet), len: packet.len }
+        table.headers[i] = MessageHeader {
+            name: name_at, name_len, parts: parts_at + i * MESSAGE_PART_SIZE, part_count: 1
+        }
+    }
+    let raw = fd.borrow().raw_fd()
+    loop {
+        let got = try { Option.Some(BatchSys.sendmmsg(raw, mut table.headers, (end - from).to_u32(), 0)?) } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EINTR { fail std.os.Errno { code } }
+                .None
+            }
+        }
+        if got is .Some(n) { return n.to_u64() }
+    }
+}
+
+/// Sleeps until `fd` takes another datagram.
+priv fn wait_writable(fd: std.os.Fd) needs { std.os.Libc } {
+    let waiting = std.os.poll_batch(fd.borrow().raw_fd(), POLLOUT_EVENT)
+    // A failure is an interruption, or past help: the caller's next send tells which.
+    let _ = std.os.Libc.poll(mut waiting, std.ffi.CNfds.from_u64(1), -1) ?? 0
+}
+
+priv const POLLOUT_EVENT: i16 = 4
+priv const MSG_DONTWAIT_LINUX: i32 = 0x40
+priv const SOCKET_NAME_SIZE: u64 = 128
+priv const MESSAGE_PART_SIZE: u64 = 16
+
+priv fn address_of_names(names: [std.os.SockAddrIn]) -> u64 needs { CMemory } {
+    CMemory.address_of_names(names, names, std.ffi.CSize.from_u64(0))
+}
+
+priv fn address_of_parts(parts: [MessagePart]) -> u64 needs { CMemory } {
+    CMemory.address_of_parts(parts, parts, std.ffi.CSize.from_u64(0))
+}

@@ -1,0 +1,42 @@
+/// Picks the link for one packet from the encoder.
+namespace bond
+
+priv const ROUTING_LOG: str = "srtla_send::sender::packet_handler"
+
+/// The link for a packet that arrives before the bond is registered: the last one used while it is
+/// still up, otherwise the first that has not timed out.
+pub fn select_pre_registration_link(links: [Link], last_selected: Option<u64>, now_ms: u64) -> Option<u64> {
+    if last_selected is .Some(i) && i < links.len() && links[i].connected && !links[i].is_timed_out(now_ms) {
+        return .Some(i)
+    }
+    links.find_index({ l => !l.is_timed_out(now_ms) })
+}
+
+/// The link for one packet: normal selection, or the best path when the packet must land.
+///
+/// A packet must land when it is data inside a keyframe window, or an SRT retransmission: that fills
+/// a hole in the receiver's buffer, and late on a poor link it is worth nothing. The override needs
+/// fresh quality scores, so it is off whenever they are not being computed, and it stays out of the
+/// way while all links are equally good.
+pub fn choose_link(mut links: [Link], last_selected: Option<u64>, now_ms: u64, settings: Settings, must_land: bool) -> Option<u64> needs { std.Log } {
+    let chosen = select_connection_idx(mut links, last_selected, now_ms, settings)
+    if !must_land { return chosen }
+    let .Some(best) = select_best_path_override_idx(links, now_ms, settings.scores_quality()) else { return chosen }
+    if chosen == .Some(best) { return chosen }
+    if std.Log.enabled(.Trace, ROUTING_LOG) {
+        let from = if chosen is .Some(i) { i.to_i64() } else { -1 }
+        std.Log.log(.Trace, ROUTING_LOG, "critical override (window/retransmit): link $from -> $best", [])
+    }
+    .Some(best)
+}
+
+/// Forgets every link's cumulative ACK when the encoder opens a new SRT session, and returns whether
+/// `isn` is one not seen before. An encoder repeats its opening packet until it is answered. That
+/// packet carries no data, so resetting again is harmless.
+pub fn note_srt_session_start(isn: u32, mut links: [Link], mut last_session_isn: Option<u32>) -> bool needs { std.Log } {
+    for link in mut links { link.reset_srt_session() }
+    if last_session_isn == .Some(isn) { return false }
+    last_session_isn = .Some(isn)
+    std.Log.log(.Info, ROUTING_LOG, "encoder started a new SRT session (isn $isn), resetting ACK state on ${links.len()} links", [])
+    true
+}

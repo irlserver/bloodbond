@@ -1,0 +1,48 @@
+/// How much a link's past behaviour scales its score.
+namespace bond
+
+/// How long after it registers a link is only lightly penalised, so that early losses do not hold a
+/// new link down.
+priv const QUALITY_GRACE_MS: u64 = 30_000
+priv const QUALITY_GRACE_NAK_PENALTY: f64 = 0.98
+/// Multiplier of a link that has never lost a packet.
+priv const QUALITY_CLEAN_BONUS: f64 = 1.1
+
+/// Share of its score a link loses right after a loss, and the time constant it recovers with. The
+/// multiplier climbs from 0.5 through 0.82 after two seconds to 0.99 after eight.
+priv const QUALITY_MAX_PENALTY: f64 = 0.5
+priv const QUALITY_PENALTY_DECAY_MS: f64 = 2000.0
+
+/// A burst of at least this many losses costs more, for this long.
+priv const QUALITY_BURST_NAKS: i32 = 5
+priv const QUALITY_BURST_MAX_AGE_MS: u64 = 3000
+priv const QUALITY_BURST_PENALTY: f64 = 0.7
+
+/// Round trips below the threshold earn a bonus. It is small so that it settles ties and nothing else.
+priv const QUALITY_RTT_BONUS_BELOW_MS: f64 = 200.0
+priv const QUALITY_RTT_FLOOR_MS: f64 = 50.0
+priv const QUALITY_MAX_RTT_BONUS: f64 = 1.03
+
+/// The factor a link's score is multiplied by for its loss history and round trip.
+pub fn calculate_quality_multiplier(l: Link, now_ms: u64) -> f64 {
+    let clean = l.congestion.nak_count == 0
+    if now_ms.saturating_sub(l.reconnection.connection_established_ms) < QUALITY_GRACE_MS {
+        return if clean { QUALITY_CLEAN_BONUS } else { QUALITY_GRACE_NAK_PENALTY }
+    }
+    let history = match l.congestion.time_since_last_nak_ms(now_ms) {
+        .Some(age_ms) => quality_loss_multiplier(age_ms, l.congestion.nak_burst_count)
+        .None => if clean { QUALITY_CLEAN_BONUS } else { 1.0 }
+    }
+    history * quality_rtt_bonus(l.rtt.smooth_rtt_ms())
+}
+
+priv fn quality_loss_multiplier(nak_age_ms: u64, burst: i32) -> f64 {
+    let m = 1.0 - QUALITY_MAX_PENALTY * (-nak_age_ms.to_f64() / QUALITY_PENALTY_DECAY_MS).exp()
+    if burst >= QUALITY_BURST_NAKS && nak_age_ms < QUALITY_BURST_MAX_AGE_MS { m * QUALITY_BURST_PENALTY } else { m }
+}
+
+/// At least 1, so a slow link is never penalised here. 0 is a link without a measurement.
+priv fn quality_rtt_bonus(rtt_ms: f64) -> f64 {
+    if rtt_ms <= 0.0 { return 1.0 }
+    (QUALITY_RTT_BONUS_BELOW_MS / rtt_ms.max(QUALITY_RTT_FLOOR_MS)).min(QUALITY_MAX_RTT_BONUS).max(1.0)
+}

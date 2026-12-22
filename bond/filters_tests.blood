@@ -1,0 +1,38 @@
+namespace bond
+
+fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
+
+test "an average starts at its first sample and ignores what is not finite" {
+    let e = Ewma.new(0.25)
+    e.update(100.0)
+    e.update(0.0 / 0.0)
+    e.update(1.0 / 0.0)
+    assert e.value == 100.0
+    e.update(200.0)
+    assert e.value == 125.0
+    e.reset()
+    assert e.value == 0.0 && !e.initialized
+}
+
+test "the Kalman filter settles on a constant and learns a trend" {
+    let k = Kalman.for_rtt()
+    for _ in 0..100u64 { k.update(50.0) }
+    assert near(k.value, 50.0, 0.01) && near(k.velocity, 0.0, 0.01)
+    for i in 0..100u64 { k.update(50.0 + i.to_f64() * 2.0) }
+    assert near(k.velocity, 2.0, 0.1)
+}
+
+test "the windowed minimum remembers the floor until it expires" {
+    let w = WindowedMin.new(1_000)
+    assert w.get() is .None
+    assert w.update(0, 20.0) == 20.0
+    for t in 1..=100u64 { assert w.update(t * 10, 80.0) == 20.0 }
+    assert w.update(1_001, 80.0) == 80.0
+    assert w.update(1_002, 10.0) == 10.0
+}
+
+test "samples further apart than the window each stand alone" {
+    let w = WindowedMin.new(1_000)
+    w.update(0, 10.0)
+    assert w.update(5_000, 90.0) == 90.0
+}

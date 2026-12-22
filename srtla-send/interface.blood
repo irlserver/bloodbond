@@ -1,0 +1,77 @@
+/// Steering a socket onto a network interface on Apple platforms.
+///
+/// Darwin routes by destination alone: a socket bound to a modem's address still leaves over the default route.
+/// Only `IP_BOUND_IF` pins it to an interface, so the interface carrying the uplink's address is looked up first.
+namespace srtla_send
+
+priv const INTERFACE_LOG: str = "srtla_send::net::apple"
+
+priv shareable extern service InterfaceSys {
+    fn getifaddrs(mut head: ListHead) -> i32 fails { std.os.Errno } = "getifaddrs"
+    fn freeifaddrs(head: u64) = "freeifaddrs"
+    /// `name` ends in a NUL.
+    fn if_nametoindex(@ptr name: [u8]) -> u32 = "if_nametoindex"
+}
+
+/// Where C leaves the head of a list it built.
+@repr(C) @derive(Copy)
+priv struct ListHead { at: u64 = 0 }
+
+/// Pins `fd` to the interface carrying `ip`, then binds `ip` so the receiver sees that source.
+///
+/// The pin comes first: Darwin picks the route from what is set when the socket is bound.
+priv fn bind_to_interface_of(
+    fd: std.os.Fd, ip: std.sys.IpAddr,
+) needs { NetSys, std.Log } fails { SocketFailure } {
+    let address = ip.text()
+    let name = try { interface_name_for_ip(ip)? } catch {
+        f => fail f.within("no interface carries uplink address $address")
+    }
+    let index = try { interface_index(name)? } catch {
+        f => fail f.within("resolve interface index for $name")
+    }
+    let (level, option): (i32, i32) = if ip is .V4(_) { (0, 25) } else { (41, 125) }
+    try { std.os.set_option(fd, level, option, index.to_i32())? } catch {
+        std.os.Errno { code } => {
+            fail SocketFailure.step("setsockopt BOUND_IF", code).within("bind uplink $address to $name (index $index)")
+        }
+    }
+    // A link-local address means nothing without the interface it is on.
+    let local = match ip {
+        .V6(v6) => std.sys.SocketAddr.v6_scoped(v6, 0, if is_link_local(v6) { index } else { 0 })
+        .V4(v4) => std.sys.SocketAddr.v4(v4, 0)
+    }
+    try { std.os.bind(fd, local)? } catch {
+        std.os.Errno { code } => fail SocketFailure.step("bind socket to source address $address", code)
+    }
+    if std.Log.enabled(.Debug, INTERFACE_LOG) {
+        std.Log.log(.Debug, INTERFACE_LOG, "uplink $address bound to interface $name (index $index)", [])
+    }
+}
+
+/// The first interface that has `ip`.
+priv fn interface_name_for_ip(ip: std.sys.IpAddr) -> str needs { NetSys } fails { SocketFailure } {
+    let head = ListHead {}
+    try { let _ = InterfaceSys.getifaddrs(mut head)? } catch {
+        std.os.Errno { code } => fail SocketFailure.step("getifaddrs", code)
+    }
+    defer { if head.at != 0 { InterfaceSys.freeifaddrs(head.at) } }
+    let at = head.at
+    while at != 0 {
+        // struct ifaddrs: next, name, flags, address.
+        let node: [u8; 32] = [0; 32]
+        copy_from_c(mut node, at)
+        let carried = socket_addr_from_c(std.bytes.load_u64_le(node, 24)).map { move a => a.ip() }
+        if carried == .Some(ip) { return text_from_c(std.bytes.load_u64_le(node, 8)) }
+        at = std.bytes.load_u64_le(node, 0)
+    }
+    fail .Steps { chain: ["address ${ip.text()} is not assigned to any interface"] }
+}
+
+/// Index 0 means "no interface", so C uses it for failure too.
+priv fn interface_index(name: str) -> u32 needs { NetSys } fails { SocketFailure } {
+    if name.contains("\0") { fail .Steps { chain: ["interface name contains a NUL byte"] } }
+    let index = InterfaceSys.if_nametoindex(std.bytes.of_str("$name\0"))
+    if index == 0 { fail SocketFailure.step("if_nametoindex", last_errno()) }
+    index
+}

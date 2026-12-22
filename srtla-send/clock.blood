@@ -1,0 +1,20 @@
+/// The one clock every timeout and round trip is measured with.
+namespace srtla_send
+
+/// Milliseconds that never run backwards. They start from the wall clock only so that 0 can mean
+/// "never" everywhere: a clock correction cannot stretch a timeout or shrink a round trip.
+@derive(Copy)
+pub struct Monotonic {
+    base_ms: u64
+    started_ns: u64
+}
+
+pub fn Monotonic.start() -> Monotonic needs { std.sys.Clock } {
+    let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    Monotonic { base_ms: std.num.max(wall_ms, 1).to_u64(), started_ns: std.sys.Clock.now() }
+}
+
+@inline
+pub fn Monotonic.now_ms(m: Monotonic) -> u64 needs { std.sys.Clock } {
+    m.base_ms + std.sys.Clock.now().saturating_sub(m.started_ns) / 1_000_000
+}

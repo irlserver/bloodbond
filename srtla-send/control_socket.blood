@@ -1,0 +1,267 @@
+/// The control protocol on a Unix socket, for any number of clients, which may also subscribe.
+namespace srtla_send
+
+priv const CONTROL_LOG: str = "srtla_send::control_socket"
+priv const SUBSCRIPTION_LOG: str = "srtla_send::subscriptions"
+/// Longest request line, its newline included. A valid one is far shorter, and a client that never
+/// ends its line must not use up the memory.
+priv const CONTROL_LINE_BYTES: u64 = 65_536
+/// Most events kept for a client that does not read them. Later ones are dropped.
+priv const CONTROL_QUEUED_EVENTS: u64 = 128
+priv const CONTROL_SOCKET_MODE: u32 = 0o600
+/// The bits of a file's mode that say what kind of file it is, and their value for a socket.
+priv const FILE_KIND_BITS: u16 = 0o170000
+priv const FILE_KIND_SOCKET: u16 = 0o140000
+
+priv shareable extern service ControlFile {
+    /// `path` ends with a zero byte.
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+}
+
+/// What opening the socket needs.
+pub bundle ControlSocketSetup = { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.Log, ControlFile }
+/// What serving it needs.
+pub bundle ControlSocketIo = { std.sys.Unix, std.sys.Net, std.sys.Poll, std.Log }
+
+pub linear struct ControlSocket {
+    priv listener: Option<std.os.Fd>
+    priv clients: Vec<ControlClient>
+    priv next_id: u64 = 0
+    priv subscriptions: Subscriptions
+}
+
+priv linear struct ControlClient {
+    id: u64
+    fd: std.os.Fd
+    /// Received, and not answered yet.
+    received: std.bytes.Bytes
+    /// What the socket has not taken yet of the line being written.
+    sending: std.bytes.Bytes
+    events: std.VecDeque<str>
+    /// Whether the poller watches for room to write instead of for requests.
+    writing: bool = false
+    /// The client has sent all it will.
+    ended: bool = false
+}
+
+/// Listens at `path`, for the owner of the process only: whoever can connect can change the routing.
+/// A socket left there by an earlier run is replaced. Anything else at the path is the operator's
+/// and stays.
+///
+/// Without a path, or when it does not work, nobody ever connects. A failure is logged, and the
+/// sender runs on.
+pub fn ControlSocket.open(path: Option<str>, mut poller: std.sys.Poller) -> ControlSocket needs { ControlSocketSetup } {
+    ControlSocket {
+        listener: match path { .Some(at) => open_control_listener(at, mut poller), .None => .None }
+        clients: Vec.new_linear()
+        subscriptions: Subscriptions.new()
+    }
+}
+
+priv fn open_control_listener(path: str, mut poller: std.sys.Poller) -> Option<std.os.Fd> needs { ControlSocketSetup } {
+    let why = try {
+        match remove_old_socket(path)? {
+            .Some(why) => why
+            .None => {
+                let listener = listen_for_owner(path, mut poller)?
+                std.Log.log(.Info, CONTROL_LOG, "unix control socket listening", [.Str("socket_path", debug_str(path))])
+                return .Some(move listener)
+            }
+        }
+    } catch { std.sys.IoError { kind, path: at } =>
+        if kind is .Other { code } && code == std.os.ENAMETOOLONG {
+            "path must be shorter than SUN_LEN"
+        } else {
+            io_error_text(std.sys.IoError { kind, path: at })
+        }
+    }
+    std.Log.log(.Warn, CONTROL_LOG, "control socket listener exited", [.Str("error", why)])
+    .None
+}
+
+/// Clears the way for a new socket at `path`, and returns why that is not possible.
+priv fn remove_old_socket(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => ?
+    }
+    if there.mode & FILE_KIND_BITS != FILE_KIND_SOCKET {
+        return .Some("$path exists and is not a socket, refusing to replace it")
+    }
+    std.sys.Fs.remove(path)?
+    .None
+}
+
+priv fn listen_for_owner(path: str, mut poller: std.sys.Poller) -> std.os.Fd needs { ControlSocketSetup } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen(path, CLIENT_BACKLOG)?
+    // The directory the socket is in covers the moment until this call.
+    try { let _ = ControlFile.chmod("$path\0", CONTROL_SOCKET_MODE)? } catch {
+        std.os.Errno { code } => {
+            std.sys.Net.close_quiet(move listener)
+            fail std.sys.io_of(code, path)
+        }
+    }
+    watch_readable(mut poller, move listener, .ControlListener)?
+}
+
+/// Handles a wakeup for the listener or for one of the clients.
+pub fn ControlSocket.ready(
+    mut c: ControlSocket,
+    source: Source,
+    mut poller: std.sys.Poller,
+    mut settings: bond.Settings,
+    stats: StatsSnapshot,
+    window: bond.CriticalWindow,
+) needs { ControlSocketIo } {
+    match source {
+        .ControlListener => c.accept_clients(mut poller)
+        .ControlClient { id } => c.serve_client(id, mut poller, mut settings, stats, window)
+        _ => {}
+    }
+}
+
+priv fn ControlSocket.accept_clients(mut c: ControlSocket, mut poller: std.sys.Poller) needs { ControlSocketIo } {
+    let .Some(listener) = c.listener else { return }
+    while true {
+        let id = c.next_id
+        let fd = try { watch_readable(mut poller, std.sys.Unix.accept(listener)?, .ControlClient { id })? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { kind, path } => {
+                let error = io_error_text(std.sys.IoError { kind, path })
+                std.Log.log(.Debug, CONTROL_LOG, "accept failed", [.Str("error", error)])
+                return
+            }
+        }
+        c.next_id += 1
+        c.clients.push(ControlClient {
+            id
+            fd
+            received: std.bytes.Bytes.new()
+            sending: std.bytes.Bytes.new()
+            events: std.VecDeque.new()
+        })
+    }
+}
+
+priv fn ControlSocket.client_index(c: ControlSocket, id: u64) -> Option<u64> {
+    c.clients.find_index() { client => client.id == id }
+}
+
+/// Reads once from a client that is not being written to, and answers every complete line it has sent.
+priv fn ControlSocket.serve_client(
+    mut c: ControlSocket,
+    id: u64,
+    mut poller: std.sys.Poller,
+    mut settings: bond.Settings,
+    stats: StatsSnapshot,
+    window: bond.CriticalWindow,
+) needs { ControlSocketIo } {
+    let .Some(at) = c.client_index(id) else { return }
+    let open = try {
+        if !c.clients[at].writing { c.clients[at].read_requests()? }
+        while c.clients[at].send_output()? {
+            let line = c.clients[at].next_request()? ?? break
+            if socket_reply(line, mut settings, stats, window, mut c.subscriptions, id) is .Some(reply) {
+                c.clients[at].queue_line(reply)
+            }
+        }
+        c.clients[at].keep_open(mut poller)?
+    } catch { ClientGone => false, std.sys.IoError { .. } => false }
+    if !open { c.drop_client(at, mut poller) }
+}
+
+/// A client whose connection is to be closed, for a reason that has been logged if it is worth it.
+priv struct ClientGone {}
+
+priv fn ControlClient.read_requests(mut client: ControlClient) needs { std.sys.Net, std.Log } fails { ClientGone } {
+    let n = try { std.sys.Net.recv_upto(client.fd, mut client.received, CLIENT_READ_BYTES)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        std.sys.IoError { kind, path } => {
+            let error = io_error_text(std.sys.IoError { kind, path })
+            std.Log.log(.Debug, CONTROL_LOG, "read failed", [.Str("error", error)])
+            fail ClientGone {}
+        }
+    }
+    if n == 0 { client.ended = true }
+}
+
+/// Takes the next complete line out of what was received. A last line without a newline counts once
+/// the client has sent all it will.
+priv fn ControlClient.next_request(mut client: ControlClient) -> Option<str> needs { std.Log } fails { ClientGone } {
+    let newline = std.bytes.find_byte_opt(client.received, 10)
+    let len = match newline { .Some(at) => at + 1, .None => client.received.len() }
+    if len > CONTROL_LINE_BYTES {
+        std.Log.log(.Warn, CONTROL_LOG, "control request line too long, closing connection", [.Uint("limit", CONTROL_LINE_BYTES)])
+        fail ClientGone {}
+    }
+    if newline is .None && !(client.ended && len > 0) { return .None }
+    let line = std.text.from_utf8_lossy(client.received.view_of()[..len])
+    client.received.consume(len)
+    .Some(line)
+}
+
+priv fn ControlClient.queue_line(mut client: ControlClient, line: str) {
+    client.sending.push_str(line)
+    client.sending.push_byte('\n')
+}
+
+/// Sends what is waiting, events last, and returns whether the socket took all of it.
+priv fn ControlClient.send_output(mut client: ControlClient) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while send_waiting(client.fd, mut client.sending)? {
+        let .Some(event) = client.events.pop_front() else { return true }
+        client.queue_line(event)
+    }
+    false
+}
+
+/// Has the poller watch for what the client is waiting for. `false` when there is nothing more to
+/// wait for.
+priv fn ControlClient.keep_open(mut client: ControlClient, mut poller: std.sys.Poller) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    let writing = !client.sending.is_empty()
+    if client.ended && !writing { return false }
+    if writing != client.writing {
+        client.writing = writing
+        watch_client(mut poller, client.fd, .ControlClient { id: client.id }, writing)?
+    }
+    true
+}
+
+priv fn ControlSocket.drop_client(mut c: ControlSocket, at: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(ControlClient { id, fd, .. }) = c.clients.try_remove(at) else { return }
+    c.subscriptions.drop_client(id)
+    close_watched(mut poller, move fd)
+}
+
+/// Whether anyone wants to hear about `topic`, so the event need not be put together if not.
+pub fn ControlSocket.has_subscribers(c: ControlSocket, topic: Topic) -> bool { c.subscriptions.has_topic(topic) }
+
+/// Sends an event to every subscriber of `topic`. `data` is JSON.
+pub fn ControlSocket.publish(mut c: ControlSocket, topic: Topic, data: str, mut poller: std.sys.Poller) needs { ControlSocketIo } {
+    for event in c.subscriptions.events(topic, data) {
+        let .Some(at) = c.client_index(event.client) else { continue }
+        if c.clients[at].events.len() >= CONTROL_QUEUED_EVENTS {
+            std.Log.log(.Debug, SUBSCRIPTION_LOG, "subscription channel full, dropped event", [
+                .Str("id", event.id), .Str("topic", debug_str(topic.name()))
+            ])
+            continue
+        }
+        c.clients[at].events.push_back(event.line.clone())
+        let open = try {
+            c.clients[at].send_output()?
+            c.clients[at].keep_open(mut poller)?
+        } catch { std.sys.IoError { .. } => false }
+        if !open { c.drop_client(at, mut poller) }
+    }
+}
+
+/// Closes every connection. The socket file stays, for the next run to replace.
+pub fn ControlSocket.close(move c: ControlSocket, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let ControlSocket { listener, clients, .. } = move c
+    clients.drain_with() { move client =>
+        let ControlClient { fd, .. } = move client
+        close_watched(mut poller, move fd)
+    }
+    match move listener { .Some(fd) => close_watched(mut poller, move fd), .None => {} }
+}

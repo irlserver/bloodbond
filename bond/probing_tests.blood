@@ -1,0 +1,84 @@
+namespace bond
+
+test "every link gets one probe with an id of its own kind" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        let links = unregistered_links([4, 5])?
+        let probes = r.start_probing(mut links, [0x22; 256], 1_000)
+        assert probes.len() == 2 && probes[0].0 == 4 && probes[1].0 == 5
+        assert probes[0].1 == wire.reg2([0x22; 256]) && probes[1].1 == probes[0].1
+        assert r.is_probing() && r.selected_conn_id() is .None
+        assert links[1].reconnection.startup_grace_deadline_ms > 1_000
+        assert r.start_probing(mut links, [0x22; 256], 1_001).is_empty()
+    }
+}
+
+test "nothing is probed once a link is registered or when there are none" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        let links = unregistered_links([4])?
+        links[0].connected = true
+        r.update_active_connections(links)
+        assert r.start_probing(mut links, [0; 256], 0).is_empty() && !r.is_probing()
+
+        let empty = fresh_registration()
+        let none = unregistered_links([])?
+        assert empty.start_probing(mut none, [0; 256], 0).is_empty() && !empty.is_probing()
+        assert !empty.check_probing_complete(9_000)
+    }
+}
+
+test "the fastest link is chosen as soon as all have answered" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        let links = unregistered_links([1, 2, 3])?
+        r.start_probing(mut links, [0; 256], 1_000)
+        assert r.process_registration_packet(2, REG_TEST_NGP, 1_050) == .Some(.RegNgp)
+        assert r.reg1_if_ngp_immediate(2, 1_050) is .None
+        r.process_registration_packet(2, REG_TEST_NGP, 1_500)
+        r.process_registration_packet(3, REG_TEST_NGP, 1_050)
+        assert !r.check_probing_complete(1_100)
+        r.process_registration_packet(1, REG_TEST_NGP, 1_150)
+        assert r.check_probing_complete(1_200)
+        assert !r.is_probing() && r.selected_conn_id() == .Some(2)
+        assert r.reg1_next_send_at_ms == 1_200 && r.pending_timeout_at_ms == 0
+        assert !r.check_probing_complete(1_201)
+
+        r.process_registration_packet(3, REG_TEST_NGP, 1_300)
+        assert r.selected_conn_id() == .Some(3)
+    }
+}
+
+test "after two seconds the best answer so far wins, or the first link if none came" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        let links = unregistered_links([1, 2])?
+        r.start_probing(mut links, [0; 256], 1_000)
+        r.process_registration_packet(2, REG_TEST_NGP, 1_800)
+        assert !r.check_probing_complete(2_999)
+        assert r.check_probing_complete(3_000)
+        assert r.selected_conn_id() == .Some(2)
+
+        let silent = fresh_registration()
+        silent.start_probing(mut links, [0; 256], 1_000)
+        assert silent.check_probing_complete(3_000)
+        assert silent.selected_conn_id() == .Some(1)
+    }
+}
+
+test "a link removed while it is probed is not waited for" {
+    provide { LogLinesKept } {
+        let r = fresh_registration()
+        let links = unregistered_links([1, 2])?
+        r.start_probing(mut links, [0; 256], 1_000)
+        r.process_registration_packet(2, REG_TEST_NGP, 1_080)
+        r.forget_connections([1], 1_100)
+        LogLines.take_lines()
+        assert r.check_probing_complete(1_100)
+        assert r.selected_conn_id() == .Some(2)
+        assert LogLines.take_lines() == [
+            "info srtla_core::registration::probing: All 1 probe responses received"
+            "info srtla_core::registration::probing: Selected connection 2 for initial registration (RTT: 80ms)"
+        ]
+    }
+}

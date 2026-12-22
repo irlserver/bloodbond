@@ -1,0 +1,36 @@
+namespace bond
+
+test "an outage reports its start and then every five seconds" {
+    let n = NoLinkLog.new()
+    assert n.on_dropped(1_000) == .Some(.Started)
+    for t in 1_001..=1_100u64 { assert n.on_dropped(t) is .None }
+    assert n.on_dropped(5_999) is .None
+    assert n.on_dropped(6_000) == .Some(.Continuing { dropped: 102, total: 103, for_ms: 5_000 })
+    assert n.on_dropped(6_001) is .None
+    assert n.on_dropped(11_000) == .Some(.Continuing { dropped: 2, total: 105, for_ms: 10_000 })
+}
+
+test "the first forwarded packet ends an outage once, and the next one starts afresh" {
+    let n = NoLinkLog.new()
+    assert n.on_forwarded(500) is .None
+    n.on_dropped(1_000)
+    n.on_dropped(1_500)
+    assert n.on_forwarded(3_000) == .Some(.Ended { total: 2, for_ms: 2_000 })
+    assert n.on_forwarded(3_001) is .None
+    assert n.on_dropped(9_000) == .Some(.Started)
+    assert n.on_forwarded(9_500) == .Some(.Ended { total: 1, for_ms: 500 })
+}
+
+test "each event has its line" {
+    let src = std.sys.SocketAddr.localhost(4_000)
+    provide { LogLinesKept } {
+        NoLinkEvent.Started.log(src)
+        NoLinkEvent.Continuing { dropped: 2, total: 3, for_ms: 5_000 }.log(src)
+        NoLinkEvent.Ended { total: 3, for_ms: 5_500 }.log(src)
+        assert LogLines.take_lines() == [
+            "warn srtla_send::sender::no_link_log: no uplink can carry traffic; dropping SRT packets from 127.0.0.1:4000"
+            "warn srtla_send::sender::no_link_log: still no uplink after 5000 ms; dropped 2 packets since the last report (3 total)"
+            "info srtla_send::sender::no_link_log: uplink available again after 5500 ms; 3 SRT packets were dropped"
+        ]
+    }
+}

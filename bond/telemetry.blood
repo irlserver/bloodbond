@@ -1,0 +1,68 @@
+/// One link's measurements at one moment, for statistics, logs and the classifiers.
+namespace bond
+
+@derive(Show)
+pub struct Telemetry {
+    pub rtt_ms: f64
+    pub rtt_min_ms: f64
+    /// Trend of the round trip in milliseconds per sample.
+    pub rtt_velocity: f64
+    pub rtt_jitter_ms: f64
+    pub rtt_stable: bool
+    pub estimated_rtt_ms: f64
+    pub last_rtt_measurement_ms: u64
+    pub queue_building_suspected: bool
+    pub nak_count: i32
+    pub nak_burst_count: i32
+    pub time_since_last_nak_ms: Option<u64>
+    pub connection_established_ms: u64
+    pub bitrate_bps: f64
+    pub bitrate_mbps: f64
+    pub bytes_sent_total: u64
+    pub base_score: i32
+    pub batch_regime: Regime
+    pub stall_latched: bool
+    pub stall_gate_events: u64
+    pub silence_pulls: u64
+    pub sole_carrier: bool
+    pub sole_carrier_excluded: bool
+    pub sole_carrier_elections: u64
+    pub data_packets_queued_total: u64
+    pub srtla_ack_entries_total: u64
+    pub last_srtla_ack_age_ms: Option<u64>
+    pub srtla_ack_epoch: u64
+    pub last_received_ms: Option<u64>
+}
+
+pub fn Link.telemetry(l: Link, now_ms: u64) -> Telemetry {
+    Telemetry {
+        rtt_ms: l.rtt.smooth_rtt_ms()
+        rtt_min_ms: l.rtt.rtt_min_ms
+        rtt_velocity: l.rtt.kalman_rtt.velocity
+        rtt_jitter_ms: l.rtt.rtt_jitter_ms
+        rtt_stable: l.rtt.is_stable()
+        estimated_rtt_ms: l.rtt.estimated_rtt_ms
+        last_rtt_measurement_ms: l.rtt.last_rtt_measurement_ms
+        queue_building_suspected: l.rtt.queue_building_suspected()
+        nak_count: l.congestion.nak_count
+        nak_burst_count: l.congestion.nak_burst_count
+        time_since_last_nak_ms: l.congestion.time_since_last_nak_ms(now_ms)
+        connection_established_ms: l.reconnection.connection_established_ms
+        bitrate_bps: l.bitrate.current_bitrate_bps
+        bitrate_mbps: l.bitrate.mbps()
+        bytes_sent_total: l.bitrate.bytes_sent_total
+        base_score: l.get_score()
+        batch_regime: l.batch.regime()
+        stall_latched: l.stall_latched()
+        stall_gate_events: l.stall_gate_events
+        silence_pulls: l.silence_pulls
+        sole_carrier: l.sole_carrier
+        sole_carrier_excluded: l.sole_carrier_excluded
+        sole_carrier_elections: l.sole_carrier_elections
+        data_packets_queued_total: l.data_packets_queued_total
+        srtla_ack_entries_total: l.srtla_ack_entries_total
+        last_srtla_ack_age_ms: l.last_srtla_ack_age_ms(now_ms)
+        srtla_ack_epoch: l.srtla_ack_epoch
+        last_received_ms: l.last_received
+    }
+}

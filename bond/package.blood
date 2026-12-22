@@ -1,0 +1,5 @@
+Package {
+    name: "bond"
+    caps: []
+    deps: [Dep { name: "wire", source: .Path { path: "../wire" } }]
+}

@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/srtla_send
+srtla-send/srtla_send
+/build/
+__pycache__/
+/dist/
+/oracle/rust/target/
+/oracle/rust/Cargo.lock

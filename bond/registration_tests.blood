@@ -1,0 +1,316 @@
+namespace bond
+
+const REG_TEST_NGP: [u8; 2] = b"\x92\x11"
+const REG_TEST_REG3: [u8; 2] = b"\x92\x02"
+const REG_TEST_ERR: [u8; 2] = b"\x92\x10"
+
+fn fresh_registration() -> Registration { Registration.new([0x11; 256]) }
+
+/// The id a receiver issues when its half is all `fill`.
+fn issued_id(r: Registration, fill: u8) -> [u8; 256] {
+    let id = r.srtla_id
+    for i in 128..256u64 { id[i] = fill }
+    id
+}
+
+fn unregistered_links(ids: [u64]) -> Vec<Link> fails { std.Malformed } {
+    let ip = std.sys.IpAddr.parse("127.0.0.1")?
+    [Link.new(id, "uplink-$id", ip, 0, id) for id in ids]
+}
+
+/// Hands `packet` to the registration and applies the answer to `link` as the receive path does.
+fn answer(mut r: Registration, mut link: Link, packet: [u8], now_ms: u64) -> Option<RegistrationEvent> needs { std.Log } {
+    let event = r.process_registration_packet(link.conn_id, packet, now_ms)
+    if event == .Some(.Reg3) { link.on_registered(now_ms) }
+    if event == .Some(.RegErr) { link.on_registration_error() }
+    event
+}
+
+test "a new handshake waits for a REG_NGP" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        let sends = r.reg_driver_pending_sends(unregistered_links([1])?, 1_000)
+        assert sends.reg1 is .None && sends.broadcast_reg2 is .None
+        assert !r.has_connected && r.pending_reg2_conn() is .None && r.selected_conn_id() is .None
+
+        assert r.process_registration_packet(1, REG_TEST_NGP, 1_000) == .Some(.RegNgp)
+        assert r.selected_conn_id() == .Some(1)
+        let .Some((conn_id, packet)) = r.reg_driver_pending_sends(unregistered_links([1])?, 1_000).reg1 else { assert false; return }
+        assert conn_id == 1 && packet == wire.reg1([0x11; 256])
+        assert r.pending_reg2_conn() == .Some(1) && r.pending_timeout_at_ms == 5_000 && r.reg1_next_send_at_ms == 5_000
+        assert r.reg_driver_pending_sends(unregistered_links([1])?, 4_999).reg1 is .None
+    }
+}
+
+test "a chosen link sends REG1 no sooner than allowed" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        r.reg1_target = .Some(1)
+        r.reg1_next_send_at_ms = 5_000
+        assert r.reg_driver_pending_sends([], 4_999).reg1 is .None
+        assert r.reg_driver_pending_sends([], 5_000).reg1 is .Some
+    }
+}
+
+test "a REG_NGP is answered at once only while nothing else is going on" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        r.process_registration_packet(3, REG_TEST_NGP, 1_000)
+        assert r.reg1_if_ngp_immediate(4, 1_000) is .None
+        assert r.reg1_if_ngp_immediate(3, 999) is .None
+        assert r.reg1_if_ngp_immediate(3, 1_000) == .Some(wire.reg1(r.srtla_id))
+        assert r.pending_timeout_at_ms == 5_000 && r.reg1_next_send_at_ms == 2_000
+
+        assert r.process_registration_packet(4, REG_TEST_NGP, 1_001) == .Some(.RegNgp)
+        assert r.selected_conn_id() == .Some(3)
+        assert r.reg1_if_ngp_immediate(3, 9_000) is .None
+
+        let live = fresh_registration()
+        live.active_connections = 1
+        live.process_registration_packet(4, REG_TEST_NGP, 1_000)
+        assert live.selected_conn_id() is .None
+    }
+}
+
+test "packets of other kinds are not registration" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        for packet in [b"\x80\x02\x00\x00", b"\x91\x00\x00\x00", b"\x92\x12\x00\x00"] {
+            assert r.process_registration_packet(1, packet, 0) is .None
+        }
+        assert r.process_registration_packet(1, b"\x92", 0) is .None
+        assert r.process_registration_packet(1, b"", 0) is .None
+    }
+}
+
+test "the whole handshake registers every link, and again after the receiver restarts" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        let links = unregistered_links([10, 20])?
+        for (first, fill) in [(0u64, 0x5au8), (1u64, 0x7eu8)] {
+            let id = links[first].conn_id
+            r.process_registration_packet(id, REG_TEST_NGP, 1_000)
+            assert r.reg_driver_pending_sends(links, 1_000).reg1 is .Some((to, _)) && to == id
+            let issued = issued_id(r, fill)
+            assert r.process_registration_packet(id, wire.reg2(issued), 1_050) == .Some(.Reg2)
+            assert r.srtla_id == issued && r.pending_reg2_conn() is .None && r.selected_conn_id() is .None
+            assert r.pending_timeout_at_ms == 5_050 && r.reg1_next_send_at_ms == 0
+
+            r.update_active_connections(links)
+            let sends = r.reg_driver_pending_sends(links, 2_000)
+            assert sends.reg1 is .None && sends.broadcast_reg2 == .Some(wire.reg2(issued))
+            assert r.reg_driver_pending_sends(links, 3_000).broadcast_reg2 is .None
+            for link in mut links { assert answer(mut r, mut link, REG_TEST_REG3, 2_050) == .Some(.Reg3) }
+            r.update_active_connections(links)
+            assert r.has_connected && r.active_connections == 2
+
+            for link in mut links { link.mark_for_recovery() }
+            r.update_active_connections(links)
+            assert r.active_connections == 0
+        }
+        assert r.out_of_phase.reg3 == 0 && r.out_of_phase.reg_err == 0
+    }
+}
+
+test "a REG2 counts only on the waiting link and with our half of the id" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        r.build_reg1_for(1, 1_000)
+        let genuine = issued_id(r, 0x5a)
+        let forged = genuine
+        forged[127] = 0
+
+        assert r.process_registration_packet(2, wire.reg2(genuine), 1_010) == .Some(.Reg2)
+        assert r.process_registration_packet(1, wire.reg2(genuine)[..257], 1_010) == .Some(.Reg2)
+        assert r.out_of_phase.reg2 == 0
+        assert r.process_registration_packet(1, wire.reg2(forged), 1_010) == .Some(.Reg2)
+        assert r.out_of_phase.reg2 == 1
+        assert r.srtla_id == [0x11u8; 256] && r.pending_reg2_conn() == .Some(1) && !r.broadcast_reg2_pending
+
+        let padded = wire.reg2(genuine)
+        padded.push_bytes([0u8; 16])
+        r.process_registration_packet(1, padded, 1_020)
+        assert r.srtla_id == genuine && r.broadcast_reg2_pending && r.pending_reg2_conn() is .None
+    }
+}
+
+test "the wait for REG2 ends after four seconds" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        r.build_reg1_for(7, 1_000)
+        assert r.clear_pending_if_timed_out(4_999) is .None
+        assert r.clear_pending_if_timed_out(5_000) == .Some(7)
+        assert r.pending_reg2_conn() is .None && r.selected_conn_id() is .None
+        assert r.pending_timeout_at_ms == 0 && r.reg1_next_send_at_ms == 5_000
+        assert r.clear_pending_if_timed_out(9_000) is .None
+    }
+}
+
+test "a REG2 for one link leaves the handshake of another alone" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        r.build_reg1_for(1, 1_000)
+        assert r.build_reg2(2) == wire.reg2(r.srtla_id)
+        assert r.pending_reg2_conn() == .Some(1) && r.selected_conn_id() == .Some(1)
+    }
+}
+
+test "each REG2 buys one REG3" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        assert r.process_registration_packet(1, REG_TEST_REG3, 0) is .None
+        assert !r.has_connected && r.out_of_phase.reg3 == 1
+
+        r.build_reg2(1)
+        r.build_reg2(1)
+        assert r.process_registration_packet(2, REG_TEST_REG3, 0) is .None
+        let link = Link.new(1, "uplink-1", std.sys.IpAddr.parse("127.0.0.1")?, 0, 1)
+        assert answer(mut r, mut link, REG_TEST_REG3, 0) == .Some(.Reg3)
+        assert r.has_connected
+        link.register_packet(7, 10)
+        link.register_packet(8, 10)
+        for _ in 0..64u64 { assert answer(mut r, mut link, REG_TEST_REG3, 20) is .None }
+        assert r.out_of_phase.reg3 == 66
+        assert link.connected && link.in_flight_packets == 2 && link.packet_log.len() == 2
+
+        r.build_reg2(1)
+        assert r.process_registration_packet(1, REG_TEST_REG3, 0) == .Some(.Reg3)
+    }
+}
+
+test "the REG2 broadcast leaves a registered link's state alone" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        let links = unregistered_links([1, 2])?
+        r.build_reg2(1)
+        assert answer(mut r, mut links[0], REG_TEST_REG3, 1_000) == .Some(.Reg3)
+        links[0].register_packet(42, 1_000)
+        r.update_active_connections(links)
+        r.broadcast_reg2_pending = true
+        assert r.reg_driver_pending_sends(links, 1_000).broadcast_reg2 is .Some
+        assert answer(mut r, mut links[0], REG_TEST_REG3, 1_010) is .None
+        assert links[0].connected && links[0].in_flight_packets == 1
+        assert answer(mut r, mut links[1], REG_TEST_REG3, 1_010) == .Some(.Reg3)
+    }
+}
+
+test "a REG_ERR nobody waits for changes nothing" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        let links = unregistered_links([1, 2])?
+        r.build_reg2(1)
+        answer(mut r, mut links[0], REG_TEST_REG3, 1_000)
+        r.build_reg1_for(2, 1_000)
+        for _ in 0..64u64 { assert answer(mut r, mut links[0], REG_TEST_ERR, 1_010) is .None }
+        assert links[0].connected && r.out_of_phase.reg_err == 64
+        assert r.pending_reg2_conn() == .Some(2) && r.selected_conn_id() == .Some(2)
+        assert r.pending_timeout_at_ms == 5_000
+    }
+}
+
+test "a REG_ERR ends the wait it answers" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        r.build_reg1_for(1, 1_000)
+        assert r.process_registration_packet(1, REG_TEST_ERR, 1_100) == .Some(.RegErr)
+        assert r.pending_reg2_conn() is .None && r.selected_conn_id() is .None
+        assert r.pending_timeout_at_ms == 0 && r.reg1_next_send_at_ms == 5_100
+
+        r.build_reg1_for(2, 2_000)
+        r.build_reg2(1)
+        assert r.process_registration_packet(1, REG_TEST_ERR, 2_100) == .Some(.RegErr)
+        assert r.pending_reg2_conn() == .Some(2)
+        assert r.process_registration_packet(1, REG_TEST_REG3, 2_200) is .None
+        assert r.out_of_phase.reg_err == 0
+    }
+}
+
+test "links added to a registered bond get their REG2 at once" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        assert r.reg2_for_added_uplinks([5]) is .None
+        r.active_connections = 1
+        r.build_reg1_for(1, 1_000)
+        assert r.reg2_for_added_uplinks([5]) is .None
+        r.pending_reg2 = .None
+        r.broadcast_reg2_pending = true
+        assert r.reg2_for_added_uplinks([5]) is .None
+        r.broadcast_reg2_pending = false
+        assert r.reg2_for_added_uplinks([]) is .None
+        assert r.process_registration_packet(5, REG_TEST_REG3, 1_900) is .None
+
+        assert r.reg2_for_added_uplinks([5, 6]) == .Some(wire.reg2(r.srtla_id))
+        for id in [5u64, 6u64] {
+            assert r.process_registration_packet(id, REG_TEST_REG3, 2_000) == .Some(.Reg3)
+            assert r.process_registration_packet(id, REG_TEST_REG3, 2_001) is .None
+        }
+    }
+}
+
+test "removing a link drops only what names it" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        r.build_reg1_for(7, 1_000)
+        r.build_reg2(7)
+        r.build_reg2(8)
+        r.forget_connections([9], 1_500)
+        assert r.pending_reg2_conn() == .Some(7)
+        r.forget_connections([7], 2_000)
+        assert r.pending_reg2_conn() is .None && r.selected_conn_id() is .None
+        assert r.reg1_next_send_at_ms == 2_000 && r.pending_timeout_at_ms == 0
+        assert r.awaiting_reg3 == [8]
+
+        r.reg1_target = .Some(8)
+        r.pending_timeout_at_ms = 6_000
+        r.forget_connections([8], 3_000)
+        assert r.selected_conn_id() is .None
+        assert r.pending_timeout_at_ms == 6_000 && r.reg1_next_send_at_ms == 2_000
+    }
+}
+
+test "moving to another receiver keeps our half of the id and starts over" {
+    provide { std.Log.Null } {
+        let r = fresh_registration()
+        r.srtla_id = issued_id(r, 0xab)
+        let links = unregistered_links([1])?
+        r.start_probing(mut links, [0x22; 256], 0)
+        r.active_connections = 1
+        r.build_reg1_for(1, 1_000)
+        r.build_reg2(2)
+        r.broadcast_reg2_pending = true
+        r.has_connected = true
+
+        r.reset_for_rehome([0xcd; 128])
+        assert r.srtla_id == issued_id(fresh_registration(), 0xcd)
+        assert r.pending_reg2_conn() is .None && r.selected_conn_id() is .None
+        assert r.pending_timeout_at_ms == 0 && r.reg1_next_send_at_ms == 0
+        assert !r.broadcast_reg2_pending && r.awaiting_reg3.is_empty() && r.active_connections == 0
+        assert !r.is_probing() && r.has_connected
+        assert r.start_probing(mut links, [0x33; 256], 2_000).len() == 1
+
+        r.build_reg1_for(1, 5_000)
+        let reply = issued_id(r, 0x5a)
+        r.process_registration_packet(1, wire.reg2(reply), 5_010)
+        assert r.srtla_id == reply && r.out_of_phase.reg2 == 0
+    }
+}
+
+test "only the first unexpected answer of each kind is a warning" {
+    provide { LogLinesKept } {
+        let r = fresh_registration()
+        for _ in 0..2u64 { r.process_registration_packet(0xab, REG_TEST_REG3, 0) }
+        assert LogLines.take_lines() == [
+            "debug srtla_core::registration: REG3 from uplink ab"
+            "warn srtla_core::registration: REG3 for uplink ab ignored: no matching registration in flight (further out-of-phase frames logged at debug)"
+            "debug srtla_core::registration: REG3 from uplink ab"
+            "debug srtla_core::registration: REG3 for uplink ab ignored: no matching registration in flight (2 so far)"
+        ]
+        r.build_reg1_for(0xab, 0)
+        r.clear_pending_if_timed_out(4_000)
+        assert LogLines.take_lines() == [
+            "debug srtla_core::registration: queueing REG1 for uplink ab"
+            "info srtla_core::registration: REG1 → uplink ab (258 bytes)"
+            "warn srtla_core::registration: REG2 wait exceeded 4000ms for uplink ab; clearing pending handshake"
+        ]
+    }
+}

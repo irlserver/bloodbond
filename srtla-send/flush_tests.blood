@@ -1,0 +1,78 @@
+namespace srtla_send
+
+test "a flush that the socket refuses resets the link and forgets its packets" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        b.keep_alive(T0)
+        b.uplinks.sockets[0].remote = std.sys.SocketAddr.localhost_v6(9)
+        b.uplinks.forward(0, data_packet(4_242), .Some(4_242), T0)
+        b.uplinks.flush_all(T0 + 15)
+        assert b.uplinks.links[0].in_flight_packets == 0 && !b.uplinks.links[0].connected
+        assert b.uplinks.sockets[0].last_sent_ms == .None
+        assert b.uplinks.tracker.get(4_242, T0 + 15) == .None
+        assert logged(NetLogLines.take_net_lines(), "periodic batch flush failed, marking for recovery")
+    }
+}
+
+test "a flush that succeeds counts its packets in flight and notes the time" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        b.keep_alive(T0)
+        b.uplinks.forward(0, data_packet(7), .Some(7), T0)
+        b.uplinks.flush_all(T0 + 15)
+        assert b.uplinks.links[0].in_flight_packets == 1 && b.uplinks.links[0].connected
+        assert b.uplinks.sockets[0].last_sent_ms == .Some(T0 + 15)
+        assert b.uplinks.tracker.get(7, T0 + 15) == .Some(b.uplinks.links[0].conn_id)
+        assert b.arrived()? == [data_packet(7)]
+    }
+}
+
+test "the link that carries a resend takes over the sequence" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        b.keep_alive(T0)
+        let resend = data_packet(901)
+        wire.mark_retransmit(mut resend)
+        b.uplinks.forward(0, data_packet(901), .Some(901), T0)
+        assert b.uplinks.tracker.get(901, T0) == .Some(b.uplinks.links[0].conn_id)
+        b.uplinks.forward(1, resend, .Some(901), T0 + 40)
+        assert b.uplinks.tracker.get(901, T0 + 60) == .Some(b.uplinks.links[1].conn_id)
+        assert b.uplinks.links[1].in_flight_packets == 0
+        b.uplinks.flush_all(T0 + 60)
+        assert b.uplinks.links[1].in_flight_packets == 1
+    }
+}
+
+test "a full batch takes older packets on other links out first" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        b.keep_alive(T0)
+        b.uplinks.forward(1, data_packet(100), .Some(100), T0)
+        let seq: u32 = 101
+        b.uplinks.forward(0, data_packet(seq), .Some(seq), T0 + 1)
+        while b.uplinks.links[0].has_batch_work() && seq < 200 {
+            seq += 1
+            b.uplinks.forward(0, data_packet(seq), .Some(seq), T0 + 1)
+        }
+        assert !b.uplinks.links[0].has_batch_work()
+        assert !b.uplinks.links[1].has_batch_work() && b.uplinks.links[1].connected
+        let sent = b.arrived()?
+        assert [wire.data_sequence(p) ?? 0 for p in sent] == [s for s in 100u32..seq + 1]
+    }
+}
+
+test "changing links below the threshold sends nothing yet" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        b.keep_alive(T0)
+        b.uplinks.forward(1, data_packet(200), .Some(200), T0)
+        b.uplinks.forward(0, data_packet(201), .Some(201), T0 + 1)
+        for l in b.uplinks.links { assert l.has_batch_work() && l.in_flight_packets == 0 }
+        assert b.arrived()?.is_empty()
+    }
+}

@@ -1,0 +1,93 @@
+/// The ways in besides the stream itself: standard input, the control socket, the keyframe port and
+/// the metrics port. None of them is needed to carry the stream, so one that fails to open is logged
+/// and the program goes on without it.
+namespace srtla_send
+
+pub bundle SideChannelIo = { ControlSocketSetup, MetricsIo, std.sys.Stdio }
+
+/// What the side channels read and may change.
+pub struct Shared {
+    pub settings: bond.Settings
+    pub keyframe: bond.CriticalWindow = bond.CriticalWindow {}
+    pub stats: StatsSnapshot
+}
+
+pub linear struct SideChannels {
+    priv input: StdinRequests
+    priv control: ControlSocket
+    priv priority: PriorityListener
+    priv metrics: MetricsServer
+}
+
+pub fn SideChannels.open(startup: Startup, mut poller: std.sys.Poller) -> SideChannels needs { SideChannelIo } {
+    if startup.priority_bind is .Some(at) { warn_if_exposed("priority sidecar (--priority-bind)", at) }
+    let priority = PriorityListener.open(startup.priority_bind, mut poller)
+    if startup.metrics_bind is .Some(at) { warn_if_exposed("metrics endpoint (--metrics-bind)", at) }
+    let metrics = MetricsServer.open(startup.metrics_bind, mut poller)
+    let input = StdinRequests.open(mut poller)
+    let control = ControlSocket.open(startup.control_socket, mut poller)
+    SideChannels { input, control, priority, metrics }
+}
+
+pub fn SideChannels.close(move s: SideChannels, mut poller: std.sys.Poller) needs { SideChannelIo } {
+    let SideChannels { control, priority, metrics, .. } = move s
+    control.close(mut poller)
+    priority.close(mut poller)
+    metrics.close(mut poller)
+}
+
+/// Handles a wakeup of one of the side channels. Any other source is ignored.
+pub fn SideChannels.ready(
+    mut s: SideChannels,
+    source: Source,
+    mut poller: std.sys.Poller,
+    mut shared: Shared,
+    now_ms: u64,
+) needs { SideChannelIo } {
+    match source {
+        .Stdin => s.input.ready(mut poller, mut shared.settings, shared.stats, shared.keyframe)
+        .Priority => {
+            for opened in s.priority.ready(mut shared.keyframe, now_ms) {
+                s.control.publish(.PriorityWindow, opened.to_json(), mut poller)
+            }
+        }
+        .ControlListener | .ControlClient { .. } => {
+            s.control.ready(source, mut poller, mut shared.settings, shared.stats, shared.keyframe)
+        }
+        .MetricsListener | .MetricsClient { .. } => {
+            s.metrics.ready(source, mut poller, now_ms) {
+                => metrics_text(shared.stats, shared.settings.mode, shared.keyframe)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Does what is due without the poller having woken for it.
+pub fn SideChannels.catch_up(
+    mut s: SideChannels, mut poller: std.sys.Poller, mut shared: Shared, now_ms: u64,
+) needs { SideChannelIo } {
+    if s.input.next_deadline() is .Some { s.ready(.Stdin, mut poller, mut shared, now_ms) }
+    s.metrics.expire(mut poller, now_ms)
+}
+
+/// When `catch_up` has something to do.
+pub fn SideChannels.next_deadline(s: SideChannels) -> Option<u64> {
+    earlier(s.input.next_deadline(), s.metrics.next_deadline())
+}
+
+/// Sends fresh statistics to whoever subscribed to them.
+pub fn SideChannels.publish_stats(
+    mut s: SideChannels, mut poller: std.sys.Poller, stats: StatsSnapshot,
+) needs { SideChannelIo } {
+    if s.control.has_subscribers(.Stats) { s.control.publish(.Stats, stats.to_json(.Documented), mut poller) }
+}
+
+/// The earlier of two deadlines, either of which may be unset.
+pub fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(_), .None) => a
+        _ => b
+    }
+}

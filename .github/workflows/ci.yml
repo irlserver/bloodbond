@@ -1,0 +1,189 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scripts:
+    name: Scripts and spelling
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck scripts/*.sh
+      - run: pipx run codespell==2.4.3
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
+
+      - name: Install srt-live-transmit
+        run: |
+          if [ "${RUNNER_OS}" = macOS ]; then
+            brew install srt
+            echo BLOOD_CC=/usr/bin/clang >>"${GITHUB_ENV}"
+          else
+            sudo apt-get update
+            sudo apt-get install -y srt-tools
+          fi
+
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: scripts/build-release.sh build/srtla_send
+      - run: build/srtla_send -v
+      - run: python3 tests/end_to_end.py build/srtla_send
+
+  # Runs the same simulated bonds through this scheduler and the Rust one.
+  oracle:
+    name: Same decisions as the Rust scheduler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: bloodbond
+      - name: Read which Rust version to compare with
+        id: upstream
+        run: echo "ref=$(cat bloodbond/UPSTREAM)" >>"${GITHUB_OUTPUT}"
+      - uses: actions/checkout@v7
+        with:
+          repository: irlserver/srtla_send
+          ref: ${{ steps.upstream.outputs.ref }}
+          path: srtla_send
+      - uses: ./bloodbond/.github/actions/setup-blood
+
+      - name: Build both
+        run: |
+          (cd bloodbond && blood pkg fetch && blood build oracle --release -o "${RUNNER_TEMP}/oracle-blood")
+          cargo build --release --manifest-path bloodbond/oracle/rust/Cargo.toml --target-dir "${RUNNER_TEMP}/oracle-rust"
+
+      # Seed 23 is left out: a tie there is decided by the last bit of exp(). See oracle/README.md.
+      - name: Compare
+        run: |
+          for seeds in "1 23" "24 40"; do
+            read -r from to <<<"${seeds}"
+            "${RUNNER_TEMP}/oracle-blood" "${from}" "${to}" 60 >blood.txt
+            "${RUNNER_TEMP}/oracle-rust/release/oracle" "${from}" "${to}" 60 >rust.txt
+            wc -l blood.txt rust.txt
+            bloodbond/oracle/compare.py rust.txt blood.txt
+          done
+
+  # The Rust version's own end-to-end suite, run against this binary: a real srtla_rec and several
+  # links with loss, delay and outages, each in its own network namespace.
+  netns:
+    name: Rust end-to-end suite against srtla_rec
+    # A GitHub-hosted runner, because the kernel needs sch_netem.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SRT_REF: 164d51bb24e258285d1a99c881b55af7e9a94894
+      SRTLA_REF: 877dc16e36d3fef421f9cffd345b54a526020732
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: bloodbond
+      - name: Read which Rust version to compare with
+        id: upstream
+        run: echo "ref=$(cat bloodbond/UPSTREAM)" >>"${GITHUB_OUTPUT}"
+      - uses: actions/checkout@v7
+        with:
+          repository: irlserver/srtla_send
+          ref: ${{ steps.upstream.outputs.ref }}
+          path: srtla_send
+      - uses: ./bloodbond/.github/actions/setup-blood
+
+      - name: Install build and network tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential libssl-dev pkg-config iproute2 tcpdump
+          sudo modprobe sch_netem || {
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+
+      - name: Restore srtla_rec and srt-live-transmit
+        id: rx-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/rx-root
+          key: netns-rx-${{ runner.os }}-${{ env.SRT_REF }}-${{ env.SRTLA_REF }}
+
+      - name: Build srtla_rec and srt-live-transmit
+        if: steps.rx-cache.outputs.cache-hit != 'true'
+        run: |
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "https://github.com/irlserver/$1.git" "$2"
+            git -C "$1" checkout -q FETCH_HEAD
+            git -C "$1" submodule update --init --depth 1
+          }
+          cd "${RUNNER_TEMP}"
+          fetch srt "${SRT_REF}"
+          cmake -S srt -B srt-build -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build srt-build -j"$(nproc)"
+          DESTDIR="${RUNNER_TEMP}/rx-root" cmake --install srt-build
+          fetch srtla "${SRTLA_REF}"
+          cmake -S srtla -B srtla-build
+          cmake --build srtla-build -j"$(nproc)"
+          install -D -m 0755 srtla-build/srtla_rec rx-root/usr/local/bin/srtla_rec
+
+      - name: Save srtla_rec and srt-live-transmit
+        if: steps.rx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/rx-root
+          key: ${{ steps.rx-cache.outputs.cache-primary-key }}
+
+      - name: Install srtla_rec and srt-live-transmit
+        run: |
+          sudo cp -a "${RUNNER_TEMP}/rx-root/." /
+          sudo ldconfig
+
+      - name: Build the Rust tests, then put the Blood binary in place of the Rust one
+        run: |
+          bloodbond/scripts/build-release.sh "${RUNNER_TEMP}/srtla_send"
+          cd srtla_send
+          # The shutdown tests wait until the kernel lists a handler for the signal. Blood blocks the
+          # signal and reads it from a signalfd, so it is listed as blocked instead of caught.
+          grep -q '"SigCgt:"' tests/signal_shutdown.rs
+          sed -i 's/"SigCgt:"/"SigBlk:"/' tests/signal_shutdown.rs
+          cargo test --locked --no-run --test 'netns_*' --test startup_bind_ordering --test signal_shutdown \
+            --message-format json >"${RUNNER_TEMP}/tests.json"
+          jq -r 'select(.profile.test == true and .executable != null) | .executable' "${RUNNER_TEMP}/tests.json" |
+            sort -u >"${RUNNER_TEMP}/tests.txt"
+          cat "${RUNNER_TEMP}/tests.txt"
+          rm target/debug/srtla_send
+          cp "${RUNNER_TEMP}/srtla_send" target/debug/srtla_send
+          target/debug/srtla_send -v
+
+      - name: Run them
+        working-directory: srtla_send
+        env:
+          NETNS_REQUIRED: "1"
+        run: |
+          status=0
+          while read -r test; do
+            echo "::group::$(basename "${test}")"
+            "${test}" --test-threads=1 --show-output </dev/null || { status=1; echo "::error::$(basename "${test}") failed"; }
+            echo "::endgroup::"
+          done <"${RUNNER_TEMP}/tests.txt"
+          # The tests must have used the Blood binary to the end.
+          cmp target/debug/srtla_send "${RUNNER_TEMP}/srtla_send"
+          exit "${status}"

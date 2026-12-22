@@ -1,0 +1,46 @@
+/// Which link each recent packet went out on, so that a loss report reaches the link that lost it.
+namespace bond
+
+/// How many packets are remembered: about five seconds at 3000 packets a second. A power of two.
+priv const SEQ_TRACKING_SIZE: u64 = 16_384
+/// How long an entry counts. Past this the receiver has given the packet up.
+priv const SEQUENCE_TRACKING_MAX_AGE_MS: u64 = 5_000
+
+/// `conn_id` 0 marks an empty slot.
+@derive(Copy)
+priv struct SequenceEntry { seq: u32, conn_id: u64, sent_ms: u64 }
+
+/// A ring indexed by the low bits of the sequence number.
+///
+/// A newer packet overwrites the one 16384 before it, so nothing has to be cleaned up. The full
+/// sequence number is stored to tell the two apart.
+pub struct SequenceTracker {
+    priv entries: Vec<SequenceEntry>
+}
+
+pub fn SequenceTracker.new() -> SequenceTracker {
+    SequenceTracker { entries: Vec.filled(SEQ_TRACKING_SIZE, SequenceEntry { seq: 0, conn_id: 0, sent_ms: 0 }) }
+}
+
+/// Records that `seq` was sent on `conn_id`. The last link to send a sequence owns it.
+@inline
+pub fn SequenceTracker.insert(mut t: SequenceTracker, seq: u32, conn_id: u64, now_ms: u64) {
+    t.entries[seq.to_u64() % SEQ_TRACKING_SIZE] = SequenceEntry { seq, conn_id, sent_ms: now_ms }
+}
+
+/// The link that last sent `seq`, unless that was too long ago or the link has been removed.
+@inline
+pub fn SequenceTracker.get(t: SequenceTracker, seq: u32, now_ms: u64) -> Option<u64> {
+    let sent = t.entries[seq.to_u64() % SEQ_TRACKING_SIZE]
+    if sent.conn_id == 0 || sent.seq != seq { return .None }
+    if now_ms.saturating_sub(sent.sent_ms) > SEQUENCE_TRACKING_MAX_AGE_MS { return .None }
+    .Some(sent.conn_id)
+}
+
+/// Forgets everything sent on `conn_id`. Used when a link goes away and when its socket is rebuilt,
+/// both rare enough to scan for.
+pub fn SequenceTracker.remove_connection(mut t: SequenceTracker, conn_id: u64) {
+    for sent in mut t.entries {
+        if sent.conn_id == conn_id { sent.conn_id = 0 }
+    }
+}

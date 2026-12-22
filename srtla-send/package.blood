@@ -1,0 +1,16 @@
+Package {
+    name: "srtla-send"
+    entry: "srtla_send.main"
+    ffi: Ffi {
+        symbols: [
+            "memmove", "memcpy", "calloc", "free", "strlen", "if_nametoindex", "getifaddrs", "freeifaddrs",
+            "recvmmsg", "sendmmsg", "getaddrinfo", "freeaddrinfo", "gai_strerror", "pthread_create", "pthread_detach",
+            "pipe", "write", "__error", "__errno_location", "srtla_send_lookup_body", "chmod",
+        ]
+    }
+    deps: [
+        Dep { name: "wire", source: .Path { path: "../wire" } }
+        Dep { name: "bond", source: .Path { path: "../bond" } }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

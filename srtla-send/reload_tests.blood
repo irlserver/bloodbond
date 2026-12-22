@@ -1,0 +1,101 @@
+namespace srtla_send
+
+priv fn remote_via(u: Uplinks, ip: str) -> Option<std.sys.SocketAddr> {
+    for i in 0..u.links.len() {
+        if u.links[i].local_ip.text() == ip { return .Some(u.sockets[i].remote) }
+    }
+    .None
+}
+
+test "a link the list no longer names goes, with its packets and its selection" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        let v6 = std.sys.SocketAddr.localhost_v6(6_000)
+        let _ = b.uplinks.add(mut b.poller, uplink_entries(["::1"])?, [v6], T0)
+        b.uplinks.tracker.insert(100, b.uplinks.links[0].conn_id, T0)
+        b.uplinks.tracker.insert(200, b.uplinks.links[1].conn_id, T0)
+        b.uplinks.last_selected = .Some(1)
+        assert b.uplinks.apply_list(mut b.poller, mut b.lookups, uplink_entries(["127.0.0.1"])?, T0) is .None
+        assert b.uplinks.links.len() == 1 && b.uplinks.sockets.len_linear() == 1
+        assert b.uplinks.last_selected == .None
+        assert b.uplinks.tracker.get(100, T0) == .Some(b.uplinks.links[0].conn_id)
+        assert b.uplinks.tracker.get(200, T0) == .None
+    }
+}
+
+test "a list that changes nothing keeps the links and the selection, and sets weights" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        let id = b.uplinks.links[0].conn_id
+        b.uplinks.last_selected = .Some(0)
+        let entries = [bond.UplinkEntry { ip: loopback_ip(), weight: 5 }]
+        assert b.uplinks.apply_list(mut b.poller, mut b.lookups, entries, T0) is .None
+        assert b.uplinks.links[0].conn_id == id && b.uplinks.links[0].link_weight == 5
+        assert b.uplinks.last_selected == .Some(0)
+        assert b.uplinks.apply_list(mut b.poller, mut b.lookups, uplink_entries(["127.0.0.1"])?, T0) is .None
+        assert b.uplinks.links[0].link_weight == 1
+    }
+}
+
+test "a family new to the bond is looked up once and does not move the links there are" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        let pinned = b.uplinks.sockets[0].remote
+        let list = uplink_entries(["127.0.0.1", "::1"])?
+        let .Some(joining) = b.uplinks.apply_list(mut b.poller, mut b.lookups, list, T0) else { assert false; return }
+        assert b.uplinks.links.len() == 1
+        let .Some(answer) = b.lookups.finished(T0) else { assert false; return }
+        assert answer.purpose == .Reload && b.lookups.finished(T0) is .None
+        let v6 = std.sys.SocketAddr.localhost_v6(9_999)
+        b.uplinks.join(mut b.poller, joining, [elsewhere(9), v6], T0)
+        assert remote_via(b.uplinks, "::1") == .Some(v6)
+        assert remote_via(b.uplinks, "127.0.0.1") == .Some(pinned)
+    }
+}
+
+test "when that lookup fails the new link is left out and the bond goes on" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        let list = uplink_entries(["127.0.0.1", "::1"])?
+        let .Some(joining) = b.uplinks.apply_list(mut b.poller, mut b.lookups, list, T0) else { assert false; return }
+        b.uplinks.join(mut b.poller, joining, [], T0)
+        assert b.uplinks.links.len() == 1 && remote_via(b.uplinks, "::1") == .None
+        assert logged(NetLogLines.take_net_lines(), "failed to add any new connections (attempted 1)")
+    }
+}
+
+test "replacing every address stays with the receiver the bond is registered with" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        let pinned = b.uplinks.sockets[0].remote
+        // As if the only link had been on another address so far.
+        b.uplinks.links[0].local_ip = std.sys.IpAddr.parse("127.0.0.3")?
+        let old = b.uplinks.links[0].conn_id
+        assert b.uplinks.apply_list(mut b.poller, mut b.lookups, uplink_entries(["127.0.0.1"])?, T0) is .None
+        assert b.uplinks.links.len() == 1 && b.uplinks.links[0].conn_id != old
+        assert b.uplinks.pinned_remotes() == [pinned] && b.lookups.finished(T0) is .None
+    }
+}
+
+test "a link added to a registered bond registers at once, and to a forming one waits" {
+    provide { BenchIo } {
+        for registered in [true, false] {
+            let b = BondBench.open(1)?
+            defer b.close()
+            b.uplinks.links[0].local_ip = std.sys.IpAddr.parse("127.0.0.3")?
+            if registered { b.keep_alive(T0) }
+            b.uplinks.registration.update_active_connections(b.uplinks.links)
+            let list = uplink_entries(["127.0.0.3", "127.0.0.1"])?
+            assert b.uplinks.apply_list(mut b.poller, mut b.lookups, list, T0) is .None
+            assert b.uplinks.links.len() == 2
+            let sent = b.arrived()?
+            assert sent.len() == (if registered { 1 } else { 0 })
+            if registered { assert sent[0] == wire.reg2(b.uplinks.registration.srtla_id) }
+        }
+    }
+}

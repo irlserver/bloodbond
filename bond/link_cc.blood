@@ -1,0 +1,418 @@
+/// The rate the scheduler should aim to keep each link below.
+///
+/// Each link has a target that climbs while its round trip is stable, holds while the round trip grows,
+/// and drops on loss. The target does not pace the link. It only steers traffic between links, and that
+/// is why loss has to be read with care: a weak radio loses a percent or two whatever is sent, and
+/// cutting the target cannot repair that. Three guards keep such a link from being cut to nothing:
+///
+/// - A link that carries little cannot have caused its loss, so it never backs off.
+/// - The target never drops below what the link is delivering. Measured throughput does not follow a
+///   cut down unless traffic really moves away, so a lower target would only be wrong.
+/// - When cuts do not reduce the loss, the loss is not ours, and the link may climb again for a while.
+namespace bond
+
+/// How far back losses are counted, and the permille above which they matter.
+priv const CC_LOSS_WINDOW_MS: u64 = 1_000
+priv const CC_LOSS_BACKOFF_PERMILLE: u32 = 5
+/// What a cut leaves of the target, in permille.
+priv const CC_BACKOFF_PERMILLE: f64 = 850.0
+/// Share of the target a link has to deliver for its loss to be its own doing, in permille. A link
+/// that has climbed fully sits near half its target, and an idle one near nothing.
+priv const CC_BACKOFF_MIN_LOAD_PERMILLE: u64 = 300
+/// Cuts in a row before they have to show an effect, and the permille of the first loss that counts
+/// as one. Three cuts take 39 percent, enough to drain a queue we were filling.
+priv const CC_BACKOFF_EFFICACY_TICKS: u32 = 3
+priv const CC_BACKOFF_IMPROVEMENT_PERMILLE: u64 = 800
+/// Ticks a link is left alone after its loss turned out not to be its own. Then it is tested again,
+/// because conditions change.
+priv const CC_UNCONGESTIVE_RETEST_TICKS: u32 = 30
+
+/// Growth per tick in permille: normally, with a stable round trip, and right after a cut.
+priv const CC_CLIMB_NORMAL_PERMILLE: f64 = 20.0
+priv const CC_CLIMB_HAI_PERMILLE: f64 = 60.0
+priv const CC_CLIMB_RECOVERY_PERMILLE: f64 = 40.0
+priv const CC_FAST_RECOVERY_TICKS: u32 = 5
+/// Most a round trip may vary, relative to its average, to count as stable.
+priv const CC_HAI_VARIANCE_FRACTION: f64 = 0.10
+
+/// Round trip over its floor above which the target holds, and from which it is cut once.
+priv const CC_HOLD_RTT_INFLATION: f64 = 1.5
+priv const CC_DRAIN_RTT_INFLATION: f64 = 2.0
+priv const CC_DRAIN_PERMILLE: f64 = 750.0
+/// How long the floor is remembered. A handover to a slower cell would otherwise look like congestion
+/// for good.
+priv const CC_RTT_MIN_WINDOW_MS: u64 = 30_000
+
+priv const CC_MIN_TARGET_BPS: u64 = 100_000
+priv const CC_MAX_TARGET_BPS: u64 = 200_000_000
+priv const CC_INITIAL_TARGET_BPS: u64 = 1_000_000
+/// Most one throughput sample may exceed the target by. A burst after a stall reads several times too
+/// high, and would raise the target far above what the link can hold.
+priv const CC_OUTLIER_FACTOR: f64 = 4.0
+
+/// The slow loss average that marks a link as degraded, and the levels at which it does and undoes so.
+/// Two seconds of averaging and four of patience ride out the sub-second stalls of a cellular link.
+priv const CC_LOSS_EWMA_TAU_MS: f64 = 2_000.0
+priv const CC_LOSS_DEGRADE_ENTER: f64 = 0.55
+priv const CC_LOSS_DEGRADE_CLEAR: f64 = 0.25
+priv const CC_LOSS_DEGRADE_SUSTAIN_MS: u64 = 4_000
+
+/// Bytes in a typical SRT packet, used to turn byte counts into packet counts.
+priv const SRT_PAYLOAD_BYTES: u64 = 1316
+
+/// What the controller is doing with a link's target.
+@derive(Copy, Eq, Show)
+pub enum CcState {
+    /// No round trip measured yet.
+    Bootstrap
+    Climbing
+    /// The round trip is growing.
+    Holding
+    /// Loss while the link was busy enough to have caused it.
+    BackingOff
+    /// The round trip doubled without loss, so a queue is overflowing.
+    Drain
+}
+
+/// The name used in statistics.
+pub fn CcState.name(s: CcState) -> str {
+    match s {
+        .Bootstrap => "bootstrap"
+        .Climbing => "climbing"
+        .Holding => "holding"
+        .BackingOff => "backing_off"
+        .Drain => "drain"
+    }
+}
+
+/// How fast a climbing target grows.
+@derive(Copy, Eq, Show)
+pub enum ClimbMode {
+    Normal
+    /// Faster, because the round trip is stable.
+    Hai
+    /// Faster for a few ticks after a cut.
+    FastRecovery
+}
+
+/// The name used in statistics.
+pub fn ClimbMode.name(m: ClimbMode) -> str {
+    match m { .Normal => "normal", .Hai => "hai", .FastRecovery => "fast_recovery" }
+}
+
+@derive(Copy)
+pub struct LossSample { at_ms: u64, sent: u32, lost: u32 }
+
+/// The controller of one link.
+pub struct LinkCongestionState {
+    state: CcState = .Bootstrap
+    climb_mode: ClimbMode = .Normal
+    target_bps: u64 = CC_MIN_TARGET_BPS
+    /// Whether the target started from measured throughput. The target itself cannot tell, because a
+    /// cut can take it down to the value it starts with.
+    seeded: bool = false
+
+    /// 0 is not measured.
+    rtt_ewma_ms: f64 = 0.0
+    /// Average distance of a sample from the average before it.
+    rtt_var_ms: f64 = 0.0
+    rtt_min_ms: Option<f64> = .None
+    rtt_min_at_ms: u64 = 0
+    last_rtt_update_ms: u64 = 0
+
+    loss_samples: std.VecDeque<LossSample>
+    window_sent: u32 = 0
+    window_lost: u32 = 0
+    /// Byte and loss counts at the previous tick, or `.None` before the first.
+    prev_totals: Option<(u64, i32)> = .None
+
+    fast_recovery_ticks: u32 = 0
+    /// Ticks of backing off since its effect was last judged, and the loss it is judged against.
+    backoff_ticks: u32 = 0
+    backoff_entry_loss_pm: u32 = 0
+    /// Cuts did not reduce the loss, so it is not ours.
+    loss_uncongestive: bool = false
+    uncongestive_ticks: u32 = 0
+
+    loss_ewma: f64 = 0.0
+    /// 0 is never.
+    loss_ewma_last_ms: u64 = 0
+    /// Since when the average has been high. 0 is not high.
+    loss_high_since_ms: u64 = 0
+    loss_degraded: bool = false
+}
+
+pub fn LinkCongestionState.new() -> LinkCongestionState {
+    LinkCongestionState { loss_samples: std.VecDeque.new() }
+}
+
+/// Folds in a round trip. The longer ago the last sample was, the more a new one counts, and after two
+/// seconds it replaces the average.
+pub fn LinkCongestionState.record_rtt(mut c: LinkCongestionState, rtt_ms: f64, now_ms: u64) {
+    if !is_finite(rtt_ms) || rtt_ms <= 0.0 { return }
+    let age_ms = now_ms.saturating_sub(c.last_rtt_update_ms)
+    let prev = c.rtt_ewma_ms
+    if prev == 0.0 || age_ms >= 2_000 {
+        c.rtt_ewma_ms = rtt_ms
+        c.rtt_var_ms = 0.0
+    } else {
+        let w_old = if age_ms >= 1_000 { 1.0 } else if age_ms >= 500 { 4.0 } else if age_ms >= 250 { 8.0 } else { 16.0 }
+        c.rtt_ewma_ms = (rtt_ms + prev * w_old) / (1.0 + w_old)
+        c.rtt_var_ms = ((rtt_ms - prev).abs() + c.rtt_var_ms * 3.0) / 4.0
+    }
+    c.last_rtt_update_ms = now_ms
+    let floor_holds = match c.rtt_min_ms {
+        .Some(floor) => floor <= rtt_ms && now_ms.saturating_sub(c.rtt_min_at_ms) <= CC_RTT_MIN_WINDOW_MS
+        .None => false
+    }
+    if !floor_holds {
+        c.rtt_min_ms = .Some(rtt_ms)
+        c.rtt_min_at_ms = now_ms
+    }
+}
+
+/// Turns the link's running totals into a loss sample for the time since the previous call. The first
+/// call only remembers them.
+pub fn LinkCongestionState.observe_traffic(
+    mut c: LinkCongestionState
+    bytes_sent_total: u64
+    nak_total: i32
+    now_ms: u64
+) {
+    let before = c.prev_totals
+    c.prev_totals = .Some((bytes_sent_total, nak_total))
+    let .Some(prev) = before else { return }
+    let bytes = bytes_sent_total.saturating_sub(prev.0)
+    let lost = std.num.max(nak_total.saturating_sub(prev.1), 0).to_u32()
+    if bytes == 0 && lost == 0 { return }
+    // Losses can be reported after the link went quiet. Counting one packet keeps the ratio defined.
+    let sent = std.num.min(bytes / SRT_PAYLOAD_BYTES, 0xffff_ffff).to_u32()
+    c.record_loss(if lost > 0 { std.num.max(sent, 1) } else { sent }, lost, now_ms)
+}
+
+pub fn LinkCongestionState.record_loss(mut c: LinkCongestionState, sent: u32, lost: u32, now_ms: u64) {
+    c.loss_samples.push_back(LossSample { at_ms: now_ms, sent, lost })
+    c.window_sent = c.window_sent.saturating_add(sent)
+    c.window_lost = c.window_lost.saturating_add(lost)
+    c.forget_old_losses(now_ms)
+}
+
+pub fn LinkCongestionState.forget_old_losses(mut c: LinkCongestionState, now_ms: u64) {
+    let cutoff = now_ms.saturating_sub(CC_LOSS_WINDOW_MS)
+    loop {
+        let .Some(front) = c.loss_samples.front() else { return }
+        let old = front.to_owned()
+        if old.at_ms >= cutoff { return }
+        c.window_sent = c.window_sent.saturating_sub(old.sent)
+        c.window_lost = c.window_lost.saturating_sub(old.lost)
+        let _ = c.loss_samples.pop_front()
+    }
+}
+
+pub fn LinkCongestionState.loss_permille(c: LinkCongestionState) -> u32 {
+    if c.window_sent == 0 { return 0 }
+    std.num.min(c.window_lost.to_u64() * 1_000 / c.window_sent.to_u64(), 1_000_000).to_u32()
+}
+
+/// Recomputes the state and the target. `observed_bps` is what the link delivers now.
+pub fn LinkCongestionState.tick(mut c: LinkCongestionState, observed_bps: u64, now_ms: u64) {
+    c.forget_old_losses(now_ms)
+    if c.rtt_ewma_ms == 0.0 {
+        c.state = .Bootstrap
+        c.climb_mode = .Normal
+        c.target_bps = CC_MIN_TARGET_BPS
+        c.seeded = false
+        return
+    }
+    let loss_pm = c.loss_permille()
+    c.update_loss_ewma(loss_pm, now_ms)
+
+    let ceiling = CC_OUTLIER_FACTOR * std.num.max(c.target_bps, CC_INITIAL_TARGET_BPS).to_f64()
+    let delivered_bps = observed_bps.to_f64().min(ceiling).to_u64()
+    if !c.seeded {
+        c.target_bps = std.num.clamp(delivered_bps, CC_INITIAL_TARGET_BPS, CC_MAX_TARGET_BPS)
+        c.seeded = true
+    }
+
+    let loss_high = loss_pm > CC_LOSS_BACKOFF_PERMILLE
+    c.judge_backoff(loss_high, loss_pm)
+    let loaded = delivered_bps * 1_000 >= c.target_bps * CC_BACKOFF_MIN_LOAD_PERMILLE
+    let ours = loss_high && loaded && !c.loss_uncongestive
+    let was = c.state
+    c.state = cc_next_state(ours, c.rtt_inflation())
+    if c.state is .Climbing && (was is .BackingOff | .Drain) { c.fast_recovery_ticks = CC_FAST_RECOVERY_TICKS }
+    c.climb_mode = if c.state is .Climbing { c.pick_climb_mode() } else { .Normal }
+
+    let next = c.next_target(was, delivered_bps.to_f64())
+    c.target_bps = std.num.clamp(next.to_u64(), CC_MIN_TARGET_BPS, CC_MAX_TARGET_BPS)
+    // Spent only after the mode was picked, so that the tick that granted it counts too.
+    c.fast_recovery_ticks = if c.state is .Climbing { c.fast_recovery_ticks.saturating_sub(1) } else { 0 }
+}
+
+/// Loss that is not ours does not stop a climb. The capacity of the link is still real.
+priv fn cc_next_state(loss_is_ours: bool, rtt_inflation: f64) -> CcState {
+    if loss_is_ours {
+        .BackingOff
+    } else if rtt_inflation >= CC_DRAIN_RTT_INFLATION {
+        .Drain
+    } else if rtt_inflation > CC_HOLD_RTT_INFLATION {
+        .Holding
+    } else {
+        .Climbing
+    }
+}
+
+/// How many times its floor the round trip is.
+pub fn LinkCongestionState.rtt_inflation(c: LinkCongestionState) -> f64 {
+    match c.rtt_min_ms { .Some(floor) => c.rtt_ewma_ms / floor, .None => 1.0 }
+}
+
+pub fn LinkCongestionState.pick_climb_mode(c: LinkCongestionState) -> ClimbMode {
+    if c.fast_recovery_ticks > 0 {
+        .FastRecovery
+    } else if c.rtt_var_ms <= c.rtt_ewma_ms * CC_HAI_VARIANCE_FRACTION {
+        .Hai
+    } else {
+        .Normal
+    }
+}
+
+/// The target for the state just entered, coming from state `was`.
+pub fn LinkCongestionState.next_target(c: LinkCongestionState, was: CcState, delivered_bps: f64) -> f64 {
+    let prev = c.target_bps.to_f64()
+    match c.state {
+        .Bootstrap | .Holding => prev
+        .Climbing => {
+            // An idle link keeps its target. If it climbed anyway, nothing would restrain the first
+            // burst it is given.
+            if delivered_bps == 0.0 { return prev }
+            let permille = match c.climb_mode {
+                .Normal => CC_CLIMB_NORMAL_PERMILLE
+                .Hai => CC_CLIMB_HAI_PERMILLE
+                .FastRecovery => CC_CLIMB_RECOVERY_PERMILLE
+            }
+            // At most twice what the link delivers.
+            prev + (prev * permille / 1000.0).min(delivered_bps * 2.0 - prev).max(0.0)
+        }
+        .BackingOff => (prev * CC_BACKOFF_PERMILLE / 1000.0).max(delivered_bps.min(prev))
+        // One cut on entry. Cutting on every tick would take the target to its floor in seconds.
+        .Drain => if was is .Drain { prev } else { prev * CC_DRAIN_PERMILLE / 1000.0 }
+    }
+}
+
+/// Decides whether cutting the target is reducing the loss, and gives up when it is not. Runs before
+/// the state changes, so the state still says whether the last tick was a cut.
+///
+/// A growing round trip deliberately does not end the verdict. Every inflated tick would then cut
+/// again, down to the floor. `Drain` and `Holding` already answer a growing round trip.
+pub fn LinkCongestionState.judge_backoff(mut c: LinkCongestionState, loss_high: bool, loss_pm: u32) {
+    if !loss_high {
+        c.backoff_ticks = 0
+        c.backoff_entry_loss_pm = 0
+        c.loss_uncongestive = false
+        c.uncongestive_ticks = 0
+        return
+    }
+    if c.loss_uncongestive {
+        c.uncongestive_ticks += 1
+        if c.uncongestive_ticks >= CC_UNCONGESTIVE_RETEST_TICKS {
+            c.loss_uncongestive = false
+            c.uncongestive_ticks = 0
+            c.backoff_ticks = 0
+            c.backoff_entry_loss_pm = loss_pm
+        }
+        return
+    }
+    if c.state != .BackingOff {
+        c.backoff_ticks = 0
+        c.backoff_entry_loss_pm = loss_pm
+        return
+    }
+    c.backoff_ticks += 1
+    if c.backoff_ticks < CC_BACKOFF_EFFICACY_TICKS { return }
+    if loss_pm.to_u64() * 1_000 < c.backoff_entry_loss_pm.to_u64() * CC_BACKOFF_IMPROVEMENT_PERMILLE {
+        c.backoff_ticks = 0
+        c.backoff_entry_loss_pm = loss_pm
+    } else {
+        c.loss_uncongestive = true
+        c.uncongestive_ticks = 0
+    }
+}
+
+/// Updates the slow loss average and the verdict that the link is degraded. The verdict lowers the
+/// link's score and never removes it, or the link could not show that it recovered.
+pub fn LinkCongestionState.update_loss_ewma(mut c: LinkCongestionState, loss_pm: u32, now_ms: u64) {
+    let loss = (loss_pm.to_f64() / 1_000.0).min(1.0)
+    if c.loss_ewma_last_ms == 0 {
+        c.loss_ewma = loss
+    } else {
+        let elapsed_ms = now_ms.saturating_sub(c.loss_ewma_last_ms).to_f64()
+        c.loss_ewma += (loss - c.loss_ewma) * (1.0 - (-elapsed_ms / CC_LOSS_EWMA_TAU_MS).exp())
+    }
+    c.loss_ewma_last_ms = now_ms
+
+    if c.loss_ewma <= CC_LOSS_DEGRADE_ENTER {
+        c.loss_high_since_ms = 0
+        if c.loss_ewma < CC_LOSS_DEGRADE_CLEAR { c.loss_degraded = false }
+    } else if c.loss_high_since_ms == 0 {
+        c.loss_high_since_ms = now_ms
+    } else if now_ms.saturating_sub(c.loss_high_since_ms) >= CC_LOSS_DEGRADE_SUSTAIN_MS {
+        c.loss_degraded = true
+    }
+}
+
+/// What one tick decided about a link.
+@derive(Copy, Show)
+pub struct LinkCcSnapshot {
+    pub state: CcState
+    /// Only meaningful while climbing.
+    pub climb_mode: ClimbMode
+    pub target_bps: u64
+    pub rtt_ewma_ms: f64
+    pub rtt_var_ms: f64
+    /// 0 is not measured.
+    pub rtt_min_ms: f64
+    pub loss_permille: u32
+    /// Slow average of the loss, from 0 to 1.
+    pub loss_ewma: f64
+    /// The loss has been high for a while, and has not recovered.
+    pub loss_degraded: bool
+}
+
+pub fn LinkCongestionState.snapshot(c: LinkCongestionState) -> LinkCcSnapshot {
+    LinkCcSnapshot {
+        state: c.state
+        climb_mode: c.climb_mode
+        target_bps: c.target_bps
+        rtt_ewma_ms: c.rtt_ewma_ms
+        rtt_var_ms: c.rtt_var_ms
+        rtt_min_ms: c.rtt_min_ms ?? 0.0
+        loss_permille: c.loss_permille()
+        loss_ewma: c.loss_ewma
+        loss_degraded: c.loss_degraded
+    }
+}
+
+/// The controllers of all links, by connection id.
+pub struct LinkCcController {
+    priv per_conn: Map<u64, LinkCongestionState>
+}
+
+pub fn LinkCcController.new() -> LinkCcController { LinkCcController { per_conn: Map.new() } }
+
+/// Feeds every link's measurements to its controller, forgets links that are gone, and returns the new
+/// state by connection id. Called once a second.
+pub fn LinkCcController.tick_all(mut cc: LinkCcController, links: [Link], now_ms: u64) -> Map<u64, LinkCcSnapshot> {
+    let alive: Map<u64, LinkCcSnapshot> = Map.with_capacity(links.len())
+    for l in links {
+        let i = cc.per_conn.ensure(l.conn_id, LinkCongestionState.new())
+        cc.per_conn.with_value_mut(i) { mut c =>
+            c.record_rtt(l.rtt.smooth_rtt_ms(), now_ms)
+            c.observe_traffic(l.bitrate.bytes_sent_total, l.congestion.nak_count, now_ms)
+            c.tick(l.bitrate.current_bitrate_bps.to_u64(), now_ms)
+            alive.insert(l.conn_id, c.snapshot())
+        }
+    }
+    cc.per_conn.retain { id, _ => alive.contains(id) }
+    alive
+}

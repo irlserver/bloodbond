@@ -1,0 +1,61 @@
+name: Release
+
+# Pushing a vX.Y.Z tag builds the packages and creates a draft release. See RELEASING.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version in the source
+        run: |
+          version="$(scripts/version.sh)"
+          if [ "${GITHUB_REF_NAME#v}" != "${version}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match version ${version} in srtla-send/build_info.blood."
+            exit 1
+          fi
+
+  build:
+    needs: check-version
+    uses: ./.github/workflows/build.yml
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # The changelog needs every tag and the full history.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: cd dist && sha256sum -- *.deb | tee sha256sums.txt
+
+      - name: Release notes
+        run: |
+          {
+            cat .github/release-notes-header.md
+            printf "## What's changed\n\n"
+            scripts/changelog.sh "${GITHUB_REF_NAME}"
+          } >notes.md
+          cat notes.md
+
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --draft --prerelease --verify-tag \
+            --title "${GITHUB_REF_NAME}" --notes-file notes.md

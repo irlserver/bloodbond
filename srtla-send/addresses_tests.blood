@@ -1,0 +1,43 @@
+namespace srtla_send
+
+priv fn dual_stack_receiver() -> Vec<std.sys.SocketAddr> fails { std.Malformed } {
+    [
+        std.sys.SocketAddr.parse("[2001:db8::1]:5000")?
+        std.sys.SocketAddr.parse("198.51.100.1:5000")?
+        std.sys.SocketAddr.parse("198.51.100.2:5000")?
+        std.sys.SocketAddr.parse("[2001:db8::2]:5000")?
+    ]
+}
+
+test "an uplink dials the first address of its own family" {
+    let all = dual_stack_receiver()?
+    assert select_remote_for_source(all, std.sys.IpAddr.parse("10.0.0.2")?)?.text() == "198.51.100.1:5000"
+    assert select_remote_for_source(all, std.sys.IpAddr.parse("2001:db8:1::2")?)?.text() == "[2001:db8::1]:5000"
+}
+
+test "an IPv4-mapped source counts as IPv4" {
+    let mapped = std.sys.IpAddr.parse("::ffff:10.0.0.2")?
+    assert canonical_ip(mapped).text() == "10.0.0.2"
+    assert select_remote_for_source(dual_stack_receiver()?, mapped)?.text() == "198.51.100.1:5000"
+    assert canonical_ip(std.sys.IpAddr.parse("::fffe:10.0.0.2")?) is .V6(_)
+}
+
+test "a receiver without the uplink's family is an error that names the source" {
+    let only_v4 = [std.sys.SocketAddr.parse("198.51.100.1:5000")?]
+    let only_v6 = [std.sys.SocketAddr.parse("[2001:db8::1]:5000")?]
+    for (all, source, line) in [
+        (only_v4, "2001:db8::9", "receiver has no IPv6 address for source 2001:db8::9")
+        (only_v6, "10.0.0.2", "receiver has no IPv4 address for source 10.0.0.2")
+        (only_v6, "::ffff:10.0.0.2", "receiver has no IPv4 address for source ::ffff:10.0.0.2")
+    ] {
+        let ip = std.sys.IpAddr.parse(source)?
+        let said = try { select_remote_for_source(all, ip)?.text() } catch { e => e.text() }
+        assert said == line
+    }
+}
+
+test "only fe80::/10 is link-local" {
+    for (text, local) in [("fe80::1", true), ("febf::1", true), ("fec0::1", false), ("2001:db8::1", false)] {
+        assert is_link_local(std.sys.Ipv6Addr.parse(text)?) == local
+    }
+}

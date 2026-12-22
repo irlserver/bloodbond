@@ -1,0 +1,64 @@
+/// How much capacity a link offers, and the weight an operator gives it.
+namespace bond
+
+pub const LINK_WEIGHT_MIN: u8 = 1
+pub const LINK_WEIGHT_MAX: u8 = 10
+/// Above this window a link gets its full weight.
+pub const LINK_WEIGHT_FULL_ABOVE_WINDOW: i32 = 20 * wire.WINDOW_MULT
+/// At or below this window the weight is ignored, because the link is congested.
+pub const LINK_WEIGHT_NONE_AT_OR_BELOW_WINDOW: i32 = 10 * wire.WINDOW_MULT
+
+/// What `weight` multiplies the classic score of a link with this window by. Between the two window
+/// limits it fades linearly from the weight to 1. A weight of 1 changes nothing at any window.
+@inline
+pub fn link_weight_multiplier(window: i32, weight: u8) -> f32 {
+    let full = std.num.clamp(weight, LINK_WEIGHT_MIN, LINK_WEIGHT_MAX).to_f32()
+    if window > LINK_WEIGHT_FULL_ABOVE_WINDOW { return full }
+    if window <= LINK_WEIGHT_NONE_AT_OR_BELOW_WINDOW { return 1.0 }
+    let span = (LINK_WEIGHT_FULL_ABOVE_WINDOW - LINK_WEIGHT_NONE_AT_OR_BELOW_WINDOW).to_f32()
+    let share = (window - LINK_WEIGHT_NONE_AT_OR_BELOW_WINDOW).to_f32() / span
+    1.0 + (full - 1.0) * share
+}
+
+/// Clamps the weights, then shifts them so that the lowest is 1 and the differences stay. Links that
+/// all have the same weight then behave as if none was given.
+pub fn normalise_link_weights(mut weights: [u8]) {
+    let lowest = LINK_WEIGHT_MAX
+    for w in mut weights {
+        w = std.num.clamp(w, LINK_WEIGHT_MIN, LINK_WEIGHT_MAX)
+        lowest = std.num.min(lowest, w)
+    }
+    for w in mut weights { w = w - lowest + 1 }
+}
+
+/// Sets the operator weight, clamped, and returns the old one if that changed it.
+pub fn Link.set_link_weight(mut l: Link, weight: u8) -> Option<u8> {
+    let clamped = std.num.clamp(weight, LINK_WEIGHT_MIN, LINK_WEIGHT_MAX)
+    if l.link_weight == clamped { return .None }
+    let before = l.link_weight
+    l.link_weight = clamped
+    .Some(before)
+}
+
+/// The window divided by the packets in flight plus one, or -1 for a link that is not registered.
+/// Queued packets count as in flight, so the score drops with every packet and not with every batch.
+@inline
+pub fn Link.get_score(l: Link) -> i32 {
+    if !l.connected { return -1 }
+    let in_flight = l.in_flight_packets.saturating_add(l.batch.queued_count())
+    l.window / std.num.max(in_flight.saturating_add(1), 1)
+}
+
+/// The score classic mode ranks links by.
+@inline
+pub fn Link.classic_weighted_score(l: Link) -> i32 {
+    let score = l.get_score()
+    if l.link_weight <= 1 || score <= 0 { return score }
+    (score.to_f32() * link_weight_multiplier(l.window, l.link_weight)).to_i32()
+}
+
+/// The score enhanced mode starts from, before quality.
+@inline
+pub fn Link.effective_base_score(l: Link, now_ms: u64) -> f64 {
+    l.get_score().to_f64() * l.phase.weight() * l.rejoin_ramp_multiplier(now_ms)
+}

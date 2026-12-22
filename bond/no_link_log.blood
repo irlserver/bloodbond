@@ -1,0 +1,77 @@
+/// Logs an outage, during which no link can carry the encoder's packets, without a line per packet.
+namespace bond
+
+/// How often a continuing outage reports its drop count.
+priv const NO_LINK_SUMMARY_INTERVAL_MS: u64 = 5_000
+priv const NO_LINK_LOG: str = "srtla_send::sender::no_link_log"
+
+@derive(Copy, Eq, Show)
+pub enum NoLinkEvent {
+    /// The first packet of an outage found no link.
+    Started
+    /// The outage goes on. `dropped` counts since the last report.
+    Continuing { dropped: u64, total: u64, for_ms: u64 }
+    /// A packet was forwarded again.
+    Ended { total: u64, for_ms: u64 }
+}
+
+@derive(Copy)
+priv struct NoLinkOutage {
+    started_ms: u64
+    last_report_ms: u64
+    dropped_since_report: u64 = 0
+    /// Starts at one: the packet that `Started` reports is in no later summary, only in the total.
+    dropped_total: u64 = 1
+}
+
+@derive(Copy)
+pub struct NoLinkLog {
+    priv outage: Option<NoLinkOutage> = .None
+}
+
+pub fn NoLinkLog.new() -> NoLinkLog { NoLinkLog {} }
+
+/// Counts a packet no link could take, and says what to log about it.
+pub fn NoLinkLog.on_dropped(mut n: NoLinkLog, now_ms: u64) -> Option<NoLinkEvent> {
+    let .Some(outage) = n.outage else {
+        n.outage = .Some(NoLinkOutage { started_ms: now_ms, last_report_ms: now_ms })
+        return .Some(.Started)
+    }
+    let o = outage
+    o.dropped_since_report += 1
+    o.dropped_total += 1
+    let event: Option<NoLinkEvent> = .None
+    if now_ms.saturating_sub(o.last_report_ms) >= NO_LINK_SUMMARY_INTERVAL_MS {
+        let for_ms = now_ms.saturating_sub(o.started_ms)
+        event = .Some(.Continuing { dropped: o.dropped_since_report, total: o.dropped_total, for_ms })
+        o.last_report_ms = now_ms
+        o.dropped_since_report = 0
+    }
+    n.outage = .Some(o)
+    event
+}
+
+/// Notes that a packet found a link, which ends an outage.
+@inline
+pub fn NoLinkLog.on_forwarded(mut n: NoLinkLog, now_ms: u64) -> Option<NoLinkEvent> {
+    let .Some(o) = n.outage else { return .None }
+    n.outage = .None
+    .Some(.Ended { total: o.dropped_total, for_ms: now_ms.saturating_sub(o.started_ms) })
+}
+
+/// Writes the log line for `event`, where `src` is the encoder.
+pub fn NoLinkEvent.log(event: NoLinkEvent, src: std.sys.SocketAddr) needs { std.Log } {
+    match event {
+        .Started => std.Log.log(.Warn, NO_LINK_LOG, "no uplink can carry traffic; dropping SRT packets from $src")
+        .Continuing { dropped, total, for_ms } => std.Log.log(
+            .Warn
+            NO_LINK_LOG
+            "still no uplink after $for_ms ms; dropped $dropped packets since the last report ($total total)"
+        )
+        .Ended { total, for_ms } => std.Log.log(
+            .Info
+            NO_LINK_LOG
+            "uplink available again after $for_ms ms; $total SRT packets were dropped"
+        )
+    }
+}

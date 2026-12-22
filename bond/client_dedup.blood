@@ -1,0 +1,83 @@
+/// Passes each distinct SRT ACK and NAK to the encoder once.
+///
+/// Receivers send ACKs, and some also NAKs, down every link, so one packet arrives once per link.
+/// libsrt answers every full ACK and retransmits for every NAK it reads, so relaying the copies would
+/// spend uplink capacity the media needs.
+///
+/// Copies are byte-identical, while a packet the far end makes afresh carries a new timestamp. Only
+/// the relay to the encoder is filtered: each copy still proves that its own link is alive.
+namespace bond
+
+/// How long a forwarded ACK hides its copies. An identical ACK is always a copy, so this only has to
+/// outlast the difference in delay between links, which reaches hundreds of milliseconds.
+priv const ACK_DEDUP_WINDOW_MS: u64 = 1_000
+/// Enough for a whole window of ACKs at 26k packets a second.
+priv const ACK_DEDUP_CAPACITY: u64 = 512
+
+/// How long a forwarded NAK hides its copies.
+///
+/// An identical NAK is not always a copy. Some receivers repeat the latest NAK every 100 ms with its
+/// original timestamp, and the repeat has to reach the encoder. A copy that arrives later than this
+/// costs at most one needless retransmission.
+priv const NAK_DEDUP_WINDOW_MS: u64 = 50
+priv const NAK_DEDUP_CAPACITY: u64 = 64
+
+@derive(Copy)
+priv struct ForwardedToClient { hash: u64, at_ms: u64 }
+
+/// The last `capacity` packets forwarded. When it is full the oldest makes room, which at worst lets
+/// a late copy through.
+priv struct ClientForwards {
+    window_ms: u64
+    capacity: u64
+    ring: Vec<ForwardedToClient>
+    next: u64 = 0
+    /// Where in the ring each hash was forwarded last.
+    latest: Map<u64, u64>
+}
+
+priv fn ClientForwards.new(capacity: u64, window_ms: u64) -> ClientForwards {
+    ClientForwards { window_ms, capacity, ring: Vec.with_capacity(capacity), latest: Map.new() }
+}
+
+/// Whether `packet` is new, in which case it is recorded as forwarded.
+priv fn ClientForwards.admit(mut r: ClientForwards, packet: [u8], now_ms: u64) -> bool {
+    let hash = std.hash.xxh64(packet, 0)
+    if r.latest.lookup(hash) is .Some(at) && now_ms.saturating_sub(r.ring[at].at_ms) < r.window_ms { return false }
+    let forwarded = ForwardedToClient { hash, at_ms: now_ms }
+    let slot = r.next
+    if slot == r.ring.len() {
+        r.ring.push(forwarded)
+    } else {
+        let evicted = r.ring[slot].hash
+        if r.latest.lookup(evicted) == .Some(slot) { r.latest.remove(evicted) }
+        r.ring[slot] = forwarded
+    }
+    r.latest.insert(hash, slot)
+    r.next = (slot + 1) % r.capacity
+    true
+}
+
+/// The ACKs and NAKs forwarded lately, whichever link they came in on. They are kept apart so that a
+/// burst of ACKs cannot push out a NAK.
+pub struct ClientDedup {
+    priv acks: ClientForwards
+    priv naks: ClientForwards
+}
+
+pub fn ClientDedup.new() -> ClientDedup {
+    ClientDedup {
+        acks: ClientForwards.new(ACK_DEDUP_CAPACITY, ACK_DEDUP_WINDOW_MS)
+        naks: ClientForwards.new(NAK_DEDUP_CAPACITY, NAK_DEDUP_WINDOW_MS)
+    }
+}
+
+/// Whether to pass this SRT ACK on. Answering yes records it, so the caller must then send it.
+pub fn ClientDedup.should_forward_ack(mut d: ClientDedup, packet: [u8], now_ms: u64) -> bool {
+    d.acks.admit(packet, now_ms)
+}
+
+/// Whether to pass this SRT NAK on. Answering yes records it, so the caller must then send it.
+pub fn ClientDedup.should_forward_nak(mut d: ClientDedup, packet: [u8], now_ms: u64) -> bool {
+    d.naks.admit(packet, now_ms)
+}

@@ -1,0 +1,30 @@
+/// The random numbers registration needs.
+namespace srtla_send
+
+/// Fills `out`. Without a working system generator the process could not make an id nobody else has,
+/// so a failure is fatal.
+priv fn fill_random(mut out: [u8]) needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(out.len())? } catch { std.os.Errno { .. } => [] }
+    for i in 0..out.len() { out[i] = bytes[i] }
+}
+
+pub fn random_id() -> [u8; 256] needs { std.sys.Random } {
+    let id: [u8; 256] = [0; 256]
+    fill_random(mut id)
+    id
+}
+
+/// The half of a bond id the receiver replaces.
+pub fn random_tail() -> [u8; 128] needs { std.sys.Random } {
+    let tail: [u8; 128] = [0; 128]
+    fill_random(mut tail)
+    tail
+}
+
+pub fn random_u64() -> u64 needs { std.sys.Random } {
+    let bytes: [u8; 8] = [0; 8]
+    fill_random(mut bytes)
+    let value: u64 = 0
+    for b in bytes { value = value << 8 | b.to_u64() }
+    value
+}

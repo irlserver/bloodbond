@@ -1,0 +1,103 @@
+/// The state of the sender in the Prometheus text format.
+namespace srtla_send
+
+/// Everything there is to scrape. Series of a link are told apart by its local address.
+pub fn metrics_text(stats: StatsSnapshot, mode: bond.Mode, window: bond.CriticalWindow) -> str {
+    let out = ""
+    push_link_metrics(mut out, stats.links)
+    push_metric(mut out, "active_links", "gauge", "links currently connected and live", "${stats.active_links()}")
+    push_metric(mut out, "total_links", "gauge", "configured link count", "${stats.links.len()}")
+    push_metric(mut out, "total_window", "gauge", "summed window across active links", "${stats.total_window()}")
+    push_metric(mut out, "total_in_flight", "gauge", "summed in-flight across active links", "${stats.total_in_flight()}")
+    push_metric(mut out, "mode", "gauge", "scheduling mode (0=classic,1=enhanced)", if mode.is_classic() { "0" } else { "1" })
+    push_metric(
+        mut out, "critical_windows_total", "counter",
+        "total keyframe-priority datagrams applied", "${window.windows_received}",
+    )
+    push_metric(
+        mut out, "critical_malformed_datagrams_total", "counter",
+        "malformed priority-sidecar datagrams", "${window.malformed_datagrams}",
+    )
+    push_metric(
+        mut out, "critical_clamped_windows_total", "counter",
+        "priority-sidecar windows capped at the maximum length", "${window.clamped_windows}",
+    )
+    out
+}
+
+priv fn push_link_metrics(mut out: str, links: [LinkStats]) {
+    push_family(mut out, links, "up", "gauge", "1 if the link is connected and not timed out") { l => metric_flag(l.is_active()) }
+    push_family(mut out, links, "rtt_ms", "gauge", "smoothed RTT") { l => "${l.rtt_ms()}" }
+    push_family(mut out, links, "rtt_min_ms", "gauge", "dual-window minimum RTT baseline") { l => metric_f64(l.measured.rtt_min_ms) }
+    push_family(mut out, links, "rtt_velocity", "gauge", "Kalman RTT velocity, ms/sample (positive = rising)") { l =>
+        metric_f64(l.measured.rtt_velocity)
+    }
+    push_family(mut out, links, "window", "gauge", "congestion window size (packets)") { l => "${l.window}" }
+    push_family(mut out, links, "in_flight", "gauge", "packets sent but not yet ACKed") { l => "${l.in_flight}" }
+    push_family(mut out, links, "nak_total", "counter", "cumulative NAK count") { l => "${l.measured.nak_count}" }
+    push_family(mut out, links, "bitrate_bytes_per_second", "gauge", "measured send rate, bytes/sec") { l =>
+        "${l.bitrate_bytes_per_sec()}"
+    }
+    push_family(mut out, links, "quality_multiplier", "gauge", "scheduler quality multiplier in [0.35, 1.1]") { l =>
+        metric_f64(l.quality_multiplier)
+    }
+    push_family(mut out, links, "stall_gated", "gauge", "link is stall-gated out of the payload rotation (0/1)") { l =>
+        metric_flag(l.measured.stall_latched)
+    }
+    push_family(mut out, links, "data_packets_queued_total", "counter", "SRT DATA datagrams queued on the link") { l =>
+        "${l.measured.data_packets_queued_total}"
+    }
+    push_family(
+        mut out, links, "srtla_ack_entries_total", "counter",
+        "SRTLA ACK sequence entries that arrived on the link",
+    ) { l => "${l.measured.srtla_ack_entries_total}" }
+    push_family(mut out, links, "stall_gate_events", "counter", "cumulative stall-latch engagements") { l =>
+        "${l.measured.stall_gate_events}"
+    }
+    push_family(
+        mut out, links, "sole_carrier", "gauge",
+        "link is the elected sole carrier while every link is quality gated (0/1)",
+    ) { l => metric_flag(l.measured.sole_carrier) }
+    push_family(
+        mut out, links, "sole_carrier_elections", "counter",
+        "cumulative sole-carrier handovers taken from another link",
+    ) { l => "${l.measured.sole_carrier_elections}" }
+    push_family(mut out, links, "silence_pulls", "counter", "cumulative fast silence-pull engagements") { l =>
+        "${l.measured.silence_pulls}"
+    }
+    push_family(
+        mut out, links, "weight", "gauge",
+        "operator link weight from the ips file, normalised so the lowest link is 1 (classic mode only)",
+    ) { l => "${l.weight}" }
+}
+
+/// One metric with a sample for each link, whose value comes from `value`.
+@inline
+priv fn push_family(mut out: str, links: [LinkStats], name: str, kind: str, help: str, value: |LinkStats| -> str) {
+    push_metric_head(mut out, "link_$name", kind, help)
+    for l in links { out.push("srtla_send_link_$name{ip=\"${l.ip.text()}\"} ${value(l)}\n") }
+}
+
+priv fn push_metric(mut out: str, name: str, kind: str, help: str, value: str) {
+    push_metric_head(mut out, name, kind, help)
+    out.push("srtla_send_$name $value\n")
+}
+
+priv fn push_metric_head(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP srtla_send_$name $help\n# TYPE srtla_send_$name $kind\n")
+}
+
+priv fn metric_flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// `x` in the shortest decimal digits that read back as `x`, never with an exponent.
+pub fn metric_f64(x: f64) -> str {
+    if x < 0.0 { return "-${metric_f64(-x)}" }
+    let text = ""
+    text.push_f64_shortest_compact(x)
+    let parts = text.split_once("e") ?? return text
+    let shift = std.text.parse_i64(parts.after) ?? return text
+    let digits = parts.before.replace(".", "")
+    // Shortest text only has an exponent when the point falls outside the digits.
+    if shift < 0 { return "0.${std.text.repeat("0", (-shift - 1).to_u64())}$digits" }
+    "$digits${std.text.repeat("0", (shift + 1).to_u64().saturating_sub(digits.len()))}"
+}

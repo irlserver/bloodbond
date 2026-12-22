@@ -1,0 +1,84 @@
+/// Queuing packets on a link, taking them off to send, and the duplicate probes among them.
+namespace bond
+
+/// Queues a packet and returns whether the queue is full. `seq` is `.None` for SRT control packets,
+/// which are not tracked.
+@inline
+pub fn Link.queue_data_packet(mut l: Link, packet: [u8], seq: Option<u32>, now_ms: u64) -> bool {
+    if seq is .Some(_) { l.data_packets_queued_total = l.data_packets_queued_total.saturating_add(1) }
+    l.bitrate.update_on_send(packet.len())
+    l.batch.queue_packet(packet, seq, now_ms)
+}
+
+/// Queues a copy of a packet whose original went out on another link, to measure this one while it
+/// is held out. Returns whether the queue is full.
+///
+/// The copy is recorded in `probe_log` and queued without a sequence. It therefore does not count as
+/// in flight, and a loss report for the sequence stays with the link that carried the original.
+pub fn Link.queue_probe_packet(mut l: Link, packet: [u8], seq: u32, now_ms: u64) -> bool {
+    l.data_packets_queued_total = l.data_packets_queued_total.saturating_add(1)
+    l.bitrate.update_on_send(packet.len())
+    l.record_probe(seq.cast_signed(), now_ms)
+    l.batch.queue_packet(packet, .None, now_ms)
+}
+
+/// Records a probe. Only its own ACK removes one, and that may never come, so a full log drops what
+/// is too old to be answered, and everything if that is not enough.
+priv fn Link.record_probe(mut l: Link, seq: i32, now_ms: u64) {
+    if l.probe_log.len() >= PROBE_LOG_SOFT_CAP {
+        let oldest_ms = now_ms.saturating_sub(PROBE_LOG_MAX_AGE_MS)
+        l.probe_log.retain { _, p => p.sent_ms >= oldest_ms }
+        if l.probe_log.len() >= PROBE_LOG_SOFT_CAP { l.probe_log.clear() }
+    }
+    let ambiguous = l.probe_log.contains(seq)
+    l.probe_log.insert(seq, Probe { sent_ms: now_ms, ambiguous })
+}
+
+/// Queues a duplicate probe if the link is held out and its turn has come. Returns whether the queue
+/// is full, or `.None` when nothing was queued. The copy is marked as a retransmission.
+pub fn Link.maybe_queue_probe_packet(mut l: Link, packet: [u8], seq: u32, now_ms: u64) -> Option<bool> {
+    if !l.connected || !(l.stall_gated || l.quality_excluded) { return .None }
+    if !l.stall_probe_due() { return .None }
+    let probe = packet.to_vec()
+    wire.mark_retransmit(mut probe)
+    .Some(l.queue_probe_packet(probe, seq, now_ms))
+}
+
+/// Whether anything is queued.
+@inline
+pub fn Link.has_batch_work(l: Link) -> bool { l.batch.has_queued_packets() }
+
+/// Whether the 15 ms timer that sends batches and settles loss reports has work on this link.
+@inline
+pub fn Link.needs_flush_timer(l: Link) -> bool {
+    l.batch.has_queued_packets() || !l.pending_naks.is_empty()
+}
+
+/// Whether the queue has waited long enough to be sent.
+@inline
+pub fn Link.needs_batch_flush(l: Link, now_ms: u64) -> bool { l.batch.needs_time_flush(now_ms) }
+
+/// Takes the queued packets to be sent and counts them as in flight.
+///
+/// They count before anything is on the wire, including those a failed send leaves behind. That is
+/// only correct because the caller has to call `mark_for_recovery` after any send error, which clears
+/// the count.
+pub fn Link.take_batch(mut l: Link, now_ms: u64) -> Drained needs { std.Log } {
+    let batch = l.batch.drain(now_ms)
+    for i in 0..batch.len() {
+        let .Some(wire_seq) = batch.sequence(i) else { continue }
+        let seq = wire_seq.cast_signed()
+        let sent_ms = batch.queued_ms(i)
+        l.register_packet(seq, sent_ms)
+        if l.unproven_sends == 0 { l.first_unproven_send_ms = sent_ms }
+        l.unproven_sends = l.unproven_sends.saturating_add(1)
+        // A loss report has usually removed the original from the log before SRT sends it again, so
+        // only the packet itself still says that it is a resend.
+        if wire.is_retransmit(batch.packet(i)) { l.packet_log.insert(seq, .None) }
+    }
+    batch
+}
+
+/// Gives the memory of a sent batch back, so that sending does not allocate for every batch.
+@inline
+pub fn Link.recycle_batch(mut l: Link, move batch: Drained) { l.batch.recycle(move batch) }

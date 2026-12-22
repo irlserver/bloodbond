@@ -1,0 +1,138 @@
+/// The control protocol: JSON-RPC 2.0, one request per line, on stdin or on the control socket.
+///
+/// See `docs/CONTROL_PROTOCOL.md`. A request without an id is a notification: it takes effect and gets
+/// no answer. Hints about critical packets do not come this way. They have a UDP socket of their own,
+/// which keeps them in order with the packets they are about.
+namespace srtla_send
+
+priv const RPC_PARSE_ERROR: i32 = -32700
+priv const RPC_INVALID_REQUEST: i32 = -32600
+priv const RPC_METHOD_NOT_FOUND: i32 = -32601
+priv const RPC_INVALID_PARAMS: i32 = -32602
+priv const RPC_SUBSCRIPTION_LIMIT: i32 = -32000
+
+pub struct RpcError { pub code: i32, pub message: str }
+
+/// Answers a request that came in on stdin. Subscriptions need a connection to push events to, so
+/// they are refused here.
+pub fn stdin_reply(line: str, mut settings: bond.Settings, stats: StatsSnapshot, window: bond.CriticalWindow) -> Option<str> {
+    rpc_reply(line) { request => try { control_result(request, mut settings, stats, window)? } }
+}
+
+/// Answers a request from `client` of the control socket.
+pub fn socket_reply(
+    line: str,
+    mut settings: bond.Settings,
+    stats: StatsSnapshot,
+    window: bond.CriticalWindow,
+    mut subscriptions: Subscriptions,
+    client: u64,
+) -> Option<str> {
+    rpc_reply(line) { request => try {
+        match request.method {
+            "subscribe" => subscribe_result(request.params, mut subscriptions, client)?
+            "unsubscribe" => unsubscribe_result(request.params, mut subscriptions, client)?
+            "get_subscription_count" => "{\"count\":${subscriptions.count()}}"
+            _ => control_result(request, mut settings, stats, window)?
+        }
+    } }
+}
+
+/// The answer to the request in `line`, whose result `call` works out as JSON. `.None` when nothing
+/// is to be sent.
+priv fn rpc_reply(line: str, call: |RpcRequest| -> Result<str, RpcError>) -> Option<str> {
+    let text = trim_spaces(line).to_owned()
+    if text.is_empty() { return .None }
+    let request = try { read_rpc_request(text)? } catch {
+        JsonError { problem, column } => {
+            let detail = json_str(JsonError { problem, column }.to_text())
+            return .Some("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":$RPC_PARSE_ERROR,\"message\":\"parse error\",\"data\":$detail},\"id\":null}")
+        }
+    }
+    let result: Result<str, RpcError> = if request.version == "2.0" {
+        call(request)
+    } else {
+        .Err(RpcError { code: RPC_INVALID_REQUEST, message: "jsonrpc version must be \"2.0\"" })
+    }
+    let id = json_text(request.id?)
+    .Some(match result {
+        .Ok(json) => "{\"jsonrpc\":\"2.0\",\"result\":$json,\"id\":$id}"
+        .Err(e) => "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":${e.code},\"message\":${json_str(e.message)}},\"id\":$id}"
+    })
+}
+
+/// Carries out the methods that both ways in offer, and returns the result as JSON with its members
+/// sorted by key.
+priv fn control_result(
+    request: RpcRequest,
+    mut settings: bond.Settings,
+    stats: StatsSnapshot,
+    window: bond.CriticalWindow,
+) -> str fails { RpcError } {
+    let params = request.params
+    match request.method {
+        "set_mode" => {
+            let .Some(name) = params.str_member("mode") else { fail wrong_param("mode: string") }
+            let .Some(mode) = bond.Mode.from_name(name) else {
+                fail RpcError { code: RPC_INVALID_PARAMS, message: "unknown mode '$name': use classic or enhanced" }
+            }
+            settings.mode = mode
+            "{\"mode\":\"${mode.name()}\"}"
+        }
+        "set_quality" => {
+            let .Some(enabled) = params.bool_member("enabled") else { fail wrong_param("enabled: bool") }
+            settings.quality_enabled = enabled
+            "{\"enabled\":$enabled}"
+        }
+        "set_stall_deselect" => {
+            let .Some(enabled) = params.bool_member("enabled") else { fail wrong_param("enabled: bool") }
+            settings.stall_deselect = enabled
+            "{\"enabled\":$enabled}"
+        }
+        "set_conn_timeout" => {
+            let .Some(ms) = params.u64_member("ms") else { fail wrong_param("ms: u64") }
+            "{\"ms\":${settings.set_conn_timeout(ms)}}"
+        }
+        "get_status" => status_json(settings, window)
+        "get_stats" => stats.to_json(.Sorted)
+        "subscribe" | "unsubscribe" => fail RpcError {
+            code: RPC_METHOD_NOT_FOUND
+            message: "${request.method} is only available on the Unix control socket (--control-socket)"
+        }
+        _ => fail RpcError { code: RPC_METHOD_NOT_FOUND, message: "unknown method: ${request.method}" }
+    }
+}
+
+priv fn wrong_param(expected: str) -> RpcError {
+    RpcError { code: RPC_INVALID_PARAMS, message: "expected params.$expected" }
+}
+
+priv fn status_json(s: bond.Settings, w: bond.CriticalWindow) -> str {
+    json_object([
+        JsonField { key: "conn_timeout_ms", json: "${s.conn_timeout_ms}" }
+        JsonField { key: "critical_clamped_windows", json: "${w.clamped_windows}" }
+        JsonField { key: "critical_malformed_datagrams", json: "${w.malformed_datagrams}" }
+        JsonField { key: "critical_windows_received", json: "${w.windows_received}" }
+        JsonField { key: "mode", json: json_str(s.mode.name()) }
+        JsonField { key: "quality_enabled", json: "${s.quality_enabled}" }
+        JsonField { key: "stall_ack_stale_ms", json: "${s.stall_ack_stale_ms}" }
+        JsonField { key: "stall_deselect", json: "${s.stall_deselect}" }
+        JsonField { key: "stall_min_in_flight", json: "${s.stall_min_in_flight}" }
+    ])
+}
+
+priv fn subscribe_result(params: Json, mut subscriptions: Subscriptions, client: u64) -> str fails { RpcError } {
+    let .Some(name) = params.str_member("topic") else { fail wrong_param("topic: string") }
+    let .Some(topic) = Topic.from_name(name) else {
+        fail RpcError { code: RPC_INVALID_PARAMS, message: "unknown topic: $name" }
+    }
+    let .Some(id) = subscriptions.subscribe(client, topic) else {
+        fail RpcError { code: RPC_SUBSCRIPTION_LIMIT, message: "subscription limit reached" }
+    }
+    "{\"subscription_id\":${json_str(id)}}"
+}
+
+priv fn unsubscribe_result(params: Json, mut subscriptions: Subscriptions, client: u64) -> str fails { RpcError } {
+    let .Some(id) = params.str_member("subscription_id") else { fail wrong_param("subscription_id: string") }
+    "{\"removed\":${subscriptions.unsubscribe(client, id)}}"
+}

@@ -1,0 +1,28 @@
+/// Links in a known state for tests.
+namespace bond
+
+priv fn registered_link(index: u64, move label: str, local_ip: std.sys.IpAddr, now_ms: u64) -> Link {
+    let l = Link.new(1_000 + index, move label, local_ip, now_ms, 1 + index)
+    l.connected = true
+    l.phase = .Live
+    l.last_received = .Some(now_ms)
+    l.reconnection = Reconnection { connection_established_ms: now_ms, startup_grace_deadline_ms: now_ms }
+    l
+}
+
+/// A registered, live link on 127.0.0.1 that has just heard from the receiver and has sent nothing.
+pub fn test_link(now_ms: u64) -> Link {
+    registered_link(0, "test-connection", .V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])), now_ms)
+}
+
+priv fn test_link_ip(index: u64) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([192, 168, 1, 10 + index.to_u8()])
+}
+
+/// `count` such links on 192.168.1.10 and up, with ids from 1000 and ACK epochs from 1.
+pub fn test_links(count: u64, now_ms: u64) -> Vec<Link> {
+    [
+        registered_link(i, "test-connection-$i", .V4(test_link_ip(i)), now_ms)
+        for i in 0..count
+    ]
+}

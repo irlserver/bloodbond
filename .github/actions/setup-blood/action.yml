@@ -1,0 +1,24 @@
+name: Set up Blood
+description: Install the pinned Blood toolchain
+
+inputs:
+  version:
+    description: Blood release to install
+    default: "0.0.19"
+  installer-ref:
+    description: Commit of anomalyco/blood the installer script is taken from
+    default: 2d107f137191b2c89b36998034017627a48fbf34
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        INSTALLER_REF: ${{ inputs.installer-ref }}
+      run: |
+        # The installer checks the archive against the release's SHA256SUMS.txt.
+        curl -fsSL --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/${INSTALLER_REF}/tools/install/install.sh" -o "${RUNNER_TEMP}/install-blood.sh"
+        sh "${RUNNER_TEMP}/install-blood.sh" --version "${VERSION}"
+        echo "${HOME}/.blood/bin" >>"${GITHUB_PATH}"
+        "${HOME}/.blood/bin/blood" --version

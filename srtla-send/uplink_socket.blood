@@ -1,0 +1,159 @@
+/// One uplink's UDP socket: bound to that uplink's source address, sending to the receiver.
+namespace srtla_send
+
+priv const UPLINK_SOCKET_LOG: str = "srtla_send::net::socket"
+/// Room for a burst of large SRT packets.
+priv const UPLINK_BUFFER_BYTES: i32 = 100 * 1024 * 1024
+priv const SO_SNDBUF_OPTION: i32 = if std.os.linux() { 7 } else { 0x1001 }
+priv const SO_RCVBUF_OPTION: i32 = if std.os.linux() { 8 } else { 0x1002 }
+
+/// The socket is never connected: a receiver with several addresses may answer from another one than it was
+/// called on, and a connected socket would drop those answers.
+pub linear struct UplinkSocket {
+    /// Names this socket on the poller. A replacement gets a new one, so a late event for its predecessor is ignored.
+    pub generation: u64
+    pub remote: std.sys.SocketAddr
+    /// When the kernel last took a datagram. `None` until it has taken one.
+    pub last_sent_ms: Option<u64> = .None
+    priv fd: std.os.Fd
+    priv table: MessageTable
+}
+
+pub fn UplinkSocket.open(
+    local_ip: std.sys.IpAddr, remote: std.sys.SocketAddr, generation: u64,
+) -> UplinkSocket needs { NetSys, std.Log } fails { SocketFailure } {
+    let fd = open_uplink_fd(local_ip)?
+    UplinkSocket { generation, remote, fd, table: MessageTable.new(1) }
+}
+
+/// Replaces the socket by a fresh one from `local_ip` to the same `remote`. On failure the old one stays in use.
+pub fn UplinkSocket.rebuild(
+    mut s: UplinkSocket, local_ip: std.sys.IpAddr, generation: u64, mut poller: std.sys.Poller,
+) needs { NetSys, std.sys.Poll, std.Log } fails { SocketFailure } {
+    let fresh = UplinkSocket.open(local_ip, s.remote, generation)?
+    try { fresh.register(mut poller)? } catch {
+        e => {
+            fresh.close()
+            fail .Steps { chain: [e.kind.message(), "register socket"] }
+        }
+    }
+    let old = std.mem.replace(mut s, move fresh)
+    old.deregister(mut poller)
+    old.close()
+}
+
+/// Sends one datagram, waiting if the socket is full.
+pub fn UplinkSocket.send(
+    mut s: UplinkSocket, packet: [u8], now_ms: u64,
+) needs { NetSys } fails { SocketFailure } {
+    send_datagram(s.fd, s.remote, packet)?
+    s.note_sent(now_ms)
+}
+
+/// Sends a whole batch, waiting whenever the socket is full. A failure says how many had got away.
+pub fn UplinkSocket.send_batch(
+    mut s: UplinkSocket, batch: bond.Drained, now_ms: u64,
+) needs { NetSys } fails { SocketFailure } {
+    let any = false
+    defer { if any { s.note_sent(now_ms) } }
+    send_batch_to(s.fd, s.remote, batch, mut s.table, || { any = true })?
+}
+
+/// Takes up to a batch of waiting datagrams from anyone, and says how many. 0 means none waited.
+pub fn UplinkSocket.receive(
+    s: UplinkSocket, mut batch: ReceiveBatch,
+) -> u64 needs { NetSys } fails { SocketFailure } {
+    batch.fill(s.fd)?
+}
+
+pub fn UplinkSocket.register(
+    s: UplinkSocket, mut poller: std.sys.Poller,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let token = Source.Uplink { generation: s.generation }.token()
+    std.sys.Poll.register_fd(mut poller, s.fd.borrow(), token, std.sys.Interest.of(.Readable))?
+}
+
+/// Stops the poller reporting this socket, until `resume`. Sending still works.
+pub fn UplinkSocket.pause(s: UplinkSocket, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    s.deregister(mut poller)
+}
+
+pub fn UplinkSocket.resume(
+    s: UplinkSocket, mut poller: std.sys.Poller,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    s.register(mut poller)?
+}
+
+/// Takes the socket off the poller, before `close`. Does nothing if it isn't on it.
+pub fn UplinkSocket.deregister(s: UplinkSocket, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.deregister_fd(mut poller, s.fd.borrow()) ?? ()
+}
+
+pub fn UplinkSocket.close(move s: UplinkSocket) needs { std.os.Libc } {
+    let UplinkSocket { fd, .. } = move s
+    close_socket(move fd)
+}
+
+/// 0 would read as "never" where these times are plain numbers.
+priv fn UplinkSocket.note_sent(mut s: UplinkSocket, now_ms: u64) { s.last_sent_ms = .Some(std.num.max(now_ms, 1)) }
+
+priv fn close_socket(move fd: std.os.Fd) needs { std.os.Libc } {
+    // Nothing is left to do about a close that fails.
+    std.os.close(move fd) ?? ()
+}
+
+priv fn send_datagram(
+    fd: std.os.Fd, to: std.sys.SocketAddr, packet: [u8],
+) needs { std.os.Libc } fails { SocketFailure } {
+    loop {
+        try {
+            let _ = std.os.send_to(fd, to, packet)?
+            return
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { fail .Os { code } }
+                wait_writable(fd)
+            }
+        }
+    }
+}
+
+/// A non-blocking UDP socket with large buffers, steered onto the interface that carries `ip`.
+priv fn open_uplink_fd(
+    ip: std.sys.IpAddr,
+) -> std.os.Fd needs { NetSys, std.Log } fails { SocketFailure } {
+    let raw = try {
+        match canonical_ip(ip) {
+            .V4(_) => std.os.socket_of(std.os.SOCK_DGRAM)?
+            .V6(_) => std.os.socket_of_v6(std.os.SOCK_DGRAM)?
+        }
+    } catch { std.os.Errno { code } => fail SocketFailure.step("create socket", code) }
+    let fd = std.os.from_raw(raw)
+    errdefer close_socket(move fd)
+    try { std.os.set_nonblocking(fd)? } catch {
+        std.os.Errno { code } => fail SocketFailure.step("set nonblocking", code)
+    }
+    enlarge_buffer(fd, SO_SNDBUF_OPTION, "send")
+    enlarge_buffer(fd, SO_RCVBUF_OPTION, "receive")
+    if std.os.target() is .MacOs {
+        bind_to_interface_of(fd, ip)?
+    } else {
+        try { std.os.bind(fd, std.sys.SocketAddr.from_ip(canonical_ip(ip), 0))? } catch {
+            std.os.Errno { code } => fail SocketFailure.step("bind socket", code)
+        }
+    }
+    fd
+}
+
+/// A smaller buffer than asked for still works, so a refusal is only worth a warning.
+priv fn enlarge_buffer(fd: std.os.Fd, option: i32, which: str) needs { std.os.Libc, std.Log } {
+    try { std.os.set_option(fd, std.os.SOL_SOCKET, option, UPLINK_BUFFER_BYTES)? } catch {
+        std.os.Errno { code } => {
+            let why = os_error_text(code)
+            std.Log.log(.Warn, UPLINK_SOCKET_LOG,
+                "Failed to set $which buffer size to $UPLINK_BUFFER_BYTES: $why", [])
+            let actual = std.os.get_option(fd, std.os.SOL_SOCKET, option) ?? return
+            std.Log.log(.Warn, UPLINK_SOCKET_LOG, "Effective $which buffer size: $actual", [])
+        }
+    }
+}

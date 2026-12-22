@@ -1,0 +1,363 @@
+/// Registers the bond and its links with the receiver.
+///
+/// One link sends REG1 with the half of the bond id we chose. The receiver answers REG2 with the
+/// whole id, every link then sends REG2, and REG3 confirms each of them. A receiver that does not
+/// know the id answers REG_NGP, which asks for a REG1.
+///
+/// None of this is authenticated and the uplink sockets accept any source, so anyone who can reach
+/// their ports can forge these packets. An answer therefore counts only while the link it arrives on
+/// is waiting for it. A real receiver only ever answers, so nothing genuine is lost.
+namespace bond
+
+priv const REGISTRATION_LOG: str = "srtla_core::registration"
+/// Bytes of the bond id that we choose. The receiver chooses the rest.
+priv const OWN_ID_LEN: u64 = wire.ID_LEN / 2
+/// How soon a REG1 may be repeated while its REG2 is awaited.
+priv const REG1_RETRY_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub enum RegistrationEvent { RegNgp, Reg2, Reg3, RegErr }
+
+/// What to send this tick.
+pub struct RegDriverSends {
+    /// The link to send a REG1 on, and the packet.
+    pub reg1: Option<(u64, Vec<u8>)> = .None
+    /// A REG2 to send on every link.
+    pub broadcast_reg2: Option<Vec<u8>> = .None
+}
+
+/// How often each kind of answer came when nobody was waiting for it.
+@derive(Copy)
+priv struct OutOfPhase { reg2: u64 = 0, reg3: u64 = 0, reg_err: u64 = 0 }
+
+/// The handshake. Links are named by `conn_id`, which stays valid when a reload reorders them.
+pub struct Registration {
+    pub srtla_id: [u8; 256]
+    /// Whether any link has ever registered. It survives a move to another receiver, so that the
+    /// normal scheduler keeps running during the new handshake.
+    pub has_connected: bool = false
+    priv active_connections: u64 = 0
+    /// The link that sent REG1 and waits for its REG2.
+    priv pending_reg2: Option<u64> = .None
+    /// When the current wait ends: for REG2, for REG3 or for probe answers. 0 is no wait.
+    priv pending_timeout_at_ms: u64 = 0
+    priv reg1_target: Option<u64> = .None
+    priv reg1_next_send_at_ms: u64 = 0
+    priv broadcast_reg2_pending: bool = false
+    /// Links that were sent a REG2 and may be confirmed by one REG3.
+    ///
+    /// REG3 clears a link's packet log, window and queue, so each REG2 buys exactly one. Otherwise a
+    /// repeated REG3 would wipe a link that is carrying traffic.
+    priv awaiting_reg3: Vec<u64>
+    priv probing: ProbingState = .NotStarted
+    priv probe_results: Vec<ProbeResult>
+    priv out_of_phase: OutOfPhase
+}
+
+/// A handshake that has not begun. `id` is random; the receiver replaces its second half.
+pub fn Registration.new(id: [u8; 256]) -> Registration {
+    Registration { srtla_id: id, awaiting_reg3: [], probe_results: [], out_of_phase: OutOfPhase {} }
+}
+
+/// Starts over with a receiver at another address, where `tail` is random.
+///
+/// The half of the id we chose is kept. A receiver that derives its half from ours then arrives at
+/// the same id, and a load balancer keeps seeing one stream. The other half is drawn again rather
+/// than cleared, so that the REG1 looks like that of a sender that just started.
+pub fn Registration.reset_for_rehome(mut r: Registration, tail: [u8; 128]) {
+    let id = r.srtla_id
+    for i in 0..tail.len() { id[OWN_ID_LEN + i] = tail[i] }
+    let has_connected = r.has_connected
+    let out_of_phase = r.out_of_phase
+    r = Registration { srtla_id: id, has_connected, awaiting_reg3: [], probe_results: [], out_of_phase }
+}
+
+/// Lets one REG3 through for this link.
+///
+/// This happens when the REG2 is built, not when it has left the host. If the kernel drops the REG2,
+/// a REG3 is accepted that was never asked for, which beats refusing a genuine one.
+priv fn Registration.expect_reg3(mut r: Registration, conn_id: u64) {
+    if !r.awaiting_reg3.contains(conn_id) { r.awaiting_reg3.push(conn_id) }
+}
+
+priv fn registration_log(level: std.log.Level, msg: str) needs { std.Log } {
+    std.Log.log(level, REGISTRATION_LOG, msg, [])
+}
+
+priv fn registration_debugs() -> bool needs { std.Log } {
+    std.Log.enabled(.Debug, REGISTRATION_LOG)
+}
+
+/// A link id as the logs show it.
+priv fn conn_hex(conn_id: u64) -> str { std.text.fmt_hex_u64(conn_id, 1) }
+
+priv fn lists_conn(ids: [u64], conn_id: u64) -> bool { ids.any({ id => id == conn_id }) }
+
+/// The REG1 to send on this link, which then waits for REG2.
+pub fn Registration.build_reg1_for(mut r: Registration, conn_id: u64, now_ms: u64) -> Vec<u8> needs { std.Log } {
+    let packet = wire.reg1(r.srtla_id)
+    if registration_debugs() { registration_log(.Debug, "queueing REG1 for uplink ${conn_hex(conn_id)}") }
+    registration_log(.Info, "REG1 → uplink ${conn_hex(conn_id)} (${packet.len()} bytes)")
+    r.pending_reg2 = .Some(conn_id)
+    r.reg1_target = .Some(conn_id)
+    r.pending_timeout_at_ms = now_ms + wire.REG2_TIMEOUT_MS
+    r.reg1_next_send_at_ms = now_ms + REG1_RETRY_MS
+    packet
+}
+
+/// The REG2 that registers this link again after it was reset.
+pub fn Registration.build_reg2(mut r: Registration, conn_id: u64) -> Vec<u8> needs { std.Log } {
+    let packet = wire.reg2(r.srtla_id)
+    if registration_debugs() { registration_log(.Debug, "queueing REG2 for uplink ${conn_hex(conn_id)}") }
+    registration_log(.Info, "REG2 → uplink ${conn_hex(conn_id)} (${packet.len()} bytes)")
+    r.expect_reg3(conn_id)
+    packet
+}
+
+/// The REG2 to send on links that a reload just added to a registered bond.
+///
+/// Every link gets a REG2 when the bond forms. One added later would otherwise sit idle until its
+/// registration times out. While the bond is still forming this is `.None`, because the handshake
+/// under way will cover the new links too.
+pub fn Registration.reg2_for_added_uplinks(mut r: Registration, added: [u64]) -> Option<Vec<u8>> needs { std.Log } {
+    let forming = r.active_connections == 0 || r.pending_reg2 is .Some || r.broadcast_reg2_pending
+    if added.is_empty() || forming { return .None }
+    for conn_id in added { r.expect_reg3(conn_id) }
+    let packet = wire.reg2(r.srtla_id)
+    registration_log(.Info, "REG2 → ${added.len()} uplink(s) added by reload (${packet.len()} bytes)")
+    .Some(packet)
+}
+
+/// Takes a registration packet that arrived on this link. `.None` means the packet changes nothing:
+/// it is of another kind, or an answer the link was not waiting for.
+pub fn Registration.process_registration_packet(
+    mut r: Registration,
+    conn_id: u64,
+    packet: [u8],
+    now_ms: u64,
+) -> Option<RegistrationEvent> needs { std.Log } {
+    let .Some(kind) = wire.packet_type(packet) else { return .None }
+    match kind {
+        wire.SRTLA_REG_NGP => {
+            if registration_debugs() { registration_log(.Debug, "REG_NGP from uplink ${conn_hex(conn_id)}") }
+            r.handle_reg_ngp(conn_id, now_ms)
+            .Some(.RegNgp)
+        }
+        wire.SRTLA_REG2 => {
+            if registration_debugs() {
+                registration_log(.Debug, "REG2 from uplink ${conn_hex(conn_id)} (len=${packet.len()})")
+            }
+            r.handle_reg2(conn_id, packet, now_ms)
+            .Some(.Reg2)
+        }
+        wire.SRTLA_REG3 => {
+            if registration_debugs() { registration_log(.Debug, "REG3 from uplink ${conn_hex(conn_id)}") }
+            if r.handle_reg3(conn_id) { .Some(.Reg3) } else { .None }
+        }
+        wire.SRTLA_REG_ERR => {
+            if registration_debugs() { registration_log(.Debug, "REG_ERR from uplink ${conn_hex(conn_id)}") }
+            if r.handle_reg_err(conn_id, now_ms) { .Some(.RegErr) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Moves the handshake on by one tick and returns what to send. Call it right after
+/// `update_active_connections`.
+pub fn Registration.reg_driver_pending_sends(
+    mut r: Registration,
+    links: [Link],
+    now_ms: u64,
+) -> RegDriverSends needs { std.Log } {
+    RegDriverSends { reg1: r.due_reg1(now_ms), broadcast_reg2: r.due_broadcast(links) }
+}
+
+/// The REG1 that opens the bond, once a link has been chosen for it and no answer is awaited.
+priv fn Registration.due_reg1(mut r: Registration, now_ms: u64) -> Option<(u64, Vec<u8>)> needs { std.Log } {
+    if r.active_connections > 0 { return .None }
+    let .Some(conn_id) = r.reg1_target else {
+        registration_log(.Debug, "No REG1 target selected; awaiting REG_NGP")
+        return .None
+    }
+    if r.pending_reg2 is .Some {
+        if registration_debugs() {
+            registration_log(
+                .Debug
+                "REG1 pending for uplink ${conn_hex(conn_id)} (timeout at ${r.pending_timeout_at_ms}), skipping send"
+            )
+        }
+        return .None
+    }
+    if now_ms < r.reg1_next_send_at_ms { return .None }
+    let packet = wire.reg1(r.srtla_id)
+    registration_log(.Info, "REG1 → uplink ${conn_hex(conn_id)} (${packet.len()} bytes)")
+    r.pending_reg2 = .Some(conn_id)
+    r.pending_timeout_at_ms = now_ms + wire.REG2_TIMEOUT_MS
+    r.reg1_next_send_at_ms = now_ms + wire.REG2_TIMEOUT_MS
+    .Some((conn_id, packet))
+}
+
+/// The REG2 for every link, once after the receiver has issued the id.
+priv fn Registration.due_broadcast(mut r: Registration, links: [Link]) -> Option<Vec<u8>> needs { std.Log } {
+    if !r.broadcast_reg2_pending { return .None }
+    r.broadcast_reg2_pending = false
+    let packet = wire.reg2(r.srtla_id)
+    registration_log(.Info, "broadcast REG2 to ${links.len()} uplinks (${packet.len()} bytes)")
+    for link in links {
+        if !link.connected {
+            r.expect_reg3(link.conn_id)
+        } else if registration_debugs() {
+            // The receiver will answer here too, and that REG3 must not wipe a working link.
+            registration_log(.Debug, "REG2 → uplink ${conn_hex(link.conn_id)} not re-armed (already connected)")
+        }
+    }
+    .Some(packet)
+}
+
+/// A receiver that does not know the bond wants a REG1. While the links are being probed this is the
+/// answer to a probe.
+priv fn Registration.handle_reg_ngp(mut r: Registration, conn_id: u64, now_ms: u64) needs { std.Log } {
+    if r.is_probing() {
+        record_probe_response(mut r, conn_id, now_ms)
+        return
+    }
+    let wanted = r.active_connections == 0 && r.pending_reg2 is .None
+    if registration_debugs() {
+        let outcome = if wanted { "accepted as REG1 target" } else { "ignored (active connections present or pending)" }
+        registration_log(.Debug, "REG_NGP from uplink ${conn_hex(conn_id)} $outcome")
+    }
+    if wanted {
+        r.reg1_target = .Some(conn_id)
+        r.reg1_next_send_at_ms = now_ms
+    }
+}
+
+/// Adopts the id the receiver issued. Every receiver echoes our half of it, so a REG2 without that
+/// half is forged or meant for another sender.
+priv fn Registration.handle_reg2(mut r: Registration, conn_id: u64, packet: [u8], now_ms: u64) needs { std.Log } {
+    if packet.len() < wire.REG2_LEN || r.pending_reg2 != .Some(conn_id) { return }
+    let id = packet[2..wire.REG2_LEN]
+    if id[..OWN_ID_LEN] != r.srtla_id[..OWN_ID_LEN] {
+        r.out_of_phase.reg2 += 1
+        log_out_of_phase("REG2", "id does not echo our half", conn_id, r.out_of_phase.reg2)
+        return
+    }
+    for i in 0..id.len() { r.srtla_id[i] = id[i] }
+    if registration_debugs() {
+        registration_log(.Debug, "REG2 from uplink ${conn_hex(conn_id)} accepted; broadcasting to peers")
+    }
+    r.pending_reg2 = .None
+    r.pending_timeout_at_ms = now_ms + wire.REG3_TIMEOUT_MS
+    r.broadcast_reg2_pending = true
+    r.reg1_target = .None
+    r.reg1_next_send_at_ms = 0
+}
+
+/// Whether this REG3 answers a REG2 sent on the link.
+priv fn Registration.handle_reg3(mut r: Registration, conn_id: u64) -> bool needs { std.Log } {
+    if !r.awaiting_reg3.contains(conn_id) {
+        r.out_of_phase.reg3 += 1
+        log_out_of_phase("REG3", "no matching registration in flight", conn_id, r.out_of_phase.reg3)
+        return false
+    }
+    r.awaiting_reg3.retain({ id => id != conn_id })
+    r.has_connected = true
+    true
+}
+
+/// Whether this REG_ERR refuses a REG1 or REG2 sent on the link.
+///
+/// Two forged bytes would otherwise disconnect a working link. Only the link that waits for REG2 may
+/// clear that wait, so that an error on one link cannot abort the handshake of another.
+priv fn Registration.handle_reg_err(mut r: Registration, conn_id: u64, now_ms: u64) -> bool needs { std.Log } {
+    let awaiting_reg2 = r.pending_reg2 == .Some(conn_id)
+    if !awaiting_reg2 && !r.awaiting_reg3.contains(conn_id) {
+        r.out_of_phase.reg_err += 1
+        log_out_of_phase("REG_ERR", "no matching registration in flight", conn_id, r.out_of_phase.reg_err)
+        return false
+    }
+    if registration_debugs() {
+        let awaited = if awaiting_reg2 { "REG2" } else { "REG3" }
+        registration_log(.Debug, "REG_ERR for uplink ${conn_hex(conn_id)} while awaiting $awaited")
+    }
+    if awaiting_reg2 { r.abandon_reg1(now_ms + wire.REG2_TIMEOUT_MS) }
+    r.awaiting_reg3.retain({ id => id != conn_id })
+    registration_log(.Warn, "registration failed for connection ${conn_hex(conn_id)}")
+    true
+}
+
+/// Stops waiting for REG2. The next REG_NGP chooses a link again, and a REG1 may go out from
+/// `next_send_at_ms`.
+priv fn Registration.abandon_reg1(mut r: Registration, next_send_at_ms: u64) {
+    r.pending_reg2 = .None
+    r.pending_timeout_at_ms = 0
+    r.reg1_target = .None
+    r.reg1_next_send_at_ms = next_send_at_ms
+}
+
+/// Warns about the first unexpected answer of each kind and keeps the rest at debug level, so that a
+/// flood of forged packets does not become a flood of log lines.
+priv fn log_out_of_phase(kind: str, reason: str, conn_id: u64, count: u64) needs { std.Log } {
+    if count == 1 {
+        registration_log(
+            .Warn
+            "$kind for uplink ${conn_hex(conn_id)} ignored: $reason (further out-of-phase frames logged at debug)"
+        )
+    } else if registration_debugs() {
+        registration_log(.Debug, "$kind for uplink ${conn_hex(conn_id)} ignored: $reason ($count so far)")
+    }
+}
+
+/// The REG1 to send straight away on a link whose REG_NGP was just accepted.
+pub fn Registration.reg1_if_ngp_immediate(
+    mut r: Registration,
+    conn_id: u64,
+    now_ms: u64,
+) -> Option<Vec<u8>> needs { std.Log } {
+    if r.active_connections > 0 || r.pending_reg2 is .Some { return .None }
+    if r.reg1_target != .Some(conn_id) || now_ms < r.reg1_next_send_at_ms { return .None }
+    if registration_debugs() { registration_log(.Debug, "REG_NGP immediate send for uplink ${conn_hex(conn_id)}") }
+    .Some(r.build_reg1_for(conn_id, now_ms))
+}
+
+/// Counts the registered links again. Call it once per tick.
+pub fn Registration.update_active_connections(mut r: Registration, links: [Link]) needs { std.Log } {
+    let count: u64 = 0
+    for link in links { if link.connected { count += 1 } }
+    if count > r.active_connections {
+        registration_log(.Info, "connection established (active=$count)")
+    } else if count < r.active_connections {
+        registration_log(.Info, "connection(s) lost - active connections: $count")
+    }
+    r.active_connections = count
+}
+
+/// The link that sent REG1 and waits for its REG2.
+pub fn Registration.pending_reg2_conn(r: Registration) -> Option<u64> { r.pending_reg2 }
+
+/// The link chosen to send REG1.
+pub fn Registration.selected_conn_id(r: Registration) -> Option<u64> { r.reg1_target }
+
+/// Gives up on a REG2 that has not come in time, and returns the link that waited for it.
+pub fn Registration.clear_pending_if_timed_out(mut r: Registration, now_ms: u64) -> Option<u64> needs { std.Log } {
+    let .Some(conn_id) = r.pending_reg2 else { return .None }
+    if r.pending_timeout_at_ms == 0 || now_ms < r.pending_timeout_at_ms { return .None }
+    registration_log(
+        .Warn
+        "REG2 wait exceeded ${wire.REG2_TIMEOUT_MS}ms for uplink ${conn_hex(conn_id)}; clearing pending handshake"
+    )
+    r.abandon_reg1(now_ms)
+    .Some(conn_id)
+}
+
+/// Drops everything that names a link a reload removed, so that the handshake does not wait for it.
+pub fn Registration.forget_connections(mut r: Registration, removed: [u64], now_ms: u64) {
+    if r.pending_reg2 is .Some(id) && lists_conn(removed, id) {
+        r.abandon_reg1(now_ms)
+    } else if r.reg1_target is .Some(id) && lists_conn(removed, id) {
+        // The timeout stays: it may belong to probes or to a REG3 that other links still wait for.
+        r.reg1_target = .None
+    }
+    r.awaiting_reg3.retain({ id => !lists_conn(removed, id) })
+    r.probe_results.retain({ p => !lists_conn(removed, p.conn_id) })
+}

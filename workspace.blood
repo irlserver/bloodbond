@@ -1,0 +1,5 @@
+/// SRTLA bonding sender. `wire` is the packet format, `bond` decides which link carries what, and
+/// `srtla-send` owns the sockets, the clock and the command line.
+Workspace {
+    members: ["wire", "bond", "srtla-send", "oracle"]
+}

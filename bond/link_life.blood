@@ -1,0 +1,259 @@
+/// A link's way through registration, keepalives, silence and recovery.
+namespace bond
+
+/// Round-trip samples a new link needs before it counts as `Live`, and the longest it waits for them.
+priv const WARMING_RTT_PROBES: u32 = 2
+priv const WARMING_TIMEOUT_MS: u64 = 5_000
+/// A link counts as degraded when its quality is below this and at least this many losses came in
+/// one burst.
+priv const DEGRADED_QUALITY_THRESHOLD: f64 = 0.5
+priv const DEGRADED_NAK_BURST_THRESHOLD: i32 = 5
+
+priv const LINK_LOG: str = "srtla_core::connection"
+
+/// Builds the keepalive for `now_ms`, which carries a report on the link, and records it as sent. A
+/// lost one needs no rollback, because the next tick sends another.
+pub fn Link.keepalive_packet(mut l: Link, now_ms: u64) -> Vec<u8> {
+    let report = wire.LinkReport {
+        conn_id: l.conn_id.to_u32()
+        window: l.window
+        in_flight: l.in_flight_packets
+        rtt_ms: l.rtt.kalman_rtt.value.to_u32()
+        nak_count: l.congestion.nak_count.cast_unsigned()
+        bytes_per_sec: (l.bitrate.current_bitrate_bps / 8.0).to_u32()
+    }
+    l.last_keepalive_sent = .Some(now_ms)
+    l.rtt.maybe_record_keepalive_sent(now_ms)
+    wire.keepalive_ext(report, now_ms)
+}
+
+/// Whether the link owes its keepalive, one a second whatever else it carries.
+///
+/// The check allows half a tick of slack. A keepalive that slipped a tick would leave a gap of two
+/// seconds in the echoes, which are the proof a stalled link rejoins on.
+pub fn Link.needs_keepalive(l: Link, now_ms: u64) -> bool {
+    if !l.connected { return false }
+    let .Some(last_ms) = l.last_keepalive_sent else { return true }
+    tick_due(now_ms, last_ms, wire.IDLE_MS)
+}
+
+pub fn Link.needs_rtt_measurement(l: Link, now_ms: u64) -> bool {
+    l.rtt.needs_measurement(l.connected, l.reconnection.connection_established_ms, now_ms)
+}
+
+/// Runs the once-a-second upkeep of a link that is not timed out, and returns the keepalive to send if
+/// one is due.
+pub fn Link.housekeeping_tick(mut l: Link, classic: bool, now_ms: u64) -> Option<Vec<u8>> needs { std.Log } {
+    let keepalive: Option<Vec<u8>> = .None
+    if l.needs_keepalive(now_ms) || l.needs_rtt_measurement(now_ms) {
+        keepalive = .Some(l.keepalive_packet(now_ms))
+    }
+    if !classic { l.perform_window_recovery(now_ms) }
+    l.bitrate.calculate(now_ms)
+    l.update_phase(now_ms)
+    l.batch.update_regime_for_bps(l.bitrate.current_bitrate_bps)
+    keepalive
+}
+
+pub fn Link.perform_window_recovery(mut l: Link, now_ms: u64) needs { std.Log } {
+    l.congestion.perform_window_recovery(mut l.window, l.connected, l.rtt.kalman_rtt.velocity, l.label, now_ms)
+}
+
+/// Takes in an echoed keepalive.
+///
+/// It is a round-trip sample only when one was being timed, which needs 3 s without a sample. It is
+/// proof of delivery every time, because a stalled link that sees a sample now and then would
+/// otherwise never have the unbroken proof it needs to rejoin.
+pub fn Link.handle_keepalive_echo(mut l: Link, packet: [u8], now_ms: u64) needs { std.Log } {
+    if l.rtt.handle_keepalive_response(packet, l.label, now_ms) is .Some(_) { l.record_rtt_probe() }
+    if keepalive_echo_proves_delivery(packet, now_ms) { l.note_delivery_proof(now_ms) }
+}
+
+/// Counts a round-trip sample toward the end of warming.
+pub fn Link.record_rtt_probe(mut l: Link) needs { std.Log } {
+    let .Warming { rtt_probes, entered_ms } = l.phase else { return }
+    let probes = rtt_probes + 1
+    if probes < WARMING_RTT_PROBES {
+        l.phase = .Warming { rtt_probes: probes, entered_ms }
+        return
+    }
+    if std.Log.enabled(.Debug, LINK_LOG) {
+        std.Log.log(.Debug, LINK_LOG, "${l.label}: warming complete, transitioning to Live")
+    }
+    l.phase = .Live
+}
+
+/// Moves the link between `Warming`, `Live` and `Degraded`.
+///
+/// A degraded link is never taken out of use. Without traffic it would get none of the ACKs that prove
+/// its recovery, and a pause of half a second, routine on cellular, would turn into a lasting outage.
+/// Degrading takes one bad signal, and recovering takes both of them clear.
+pub fn Link.update_phase(mut l: Link, now_ms: u64) needs { std.Log } {
+    let quality = l.quality_cache.multiplier
+    let burst = l.congestion.nak_burst_count
+    let logs = std.Log.enabled(.Debug, LINK_LOG)
+    match l.phase {
+        .Registering => {}
+        .Warming { entered_ms, .. } => {
+            if now_ms.saturating_sub(entered_ms) < WARMING_TIMEOUT_MS { return }
+            if logs {
+                std.Log.log(
+                    .Debug,
+                    LINK_LOG,
+                    "${l.label}: warming timeout (${WARMING_TIMEOUT_MS}ms), auto-promoting to Live",
+                )
+            }
+            l.phase = .Live
+        }
+        .Live => {
+            let nak_degraded = quality < DEGRADED_QUALITY_THRESHOLD && burst >= DEGRADED_NAK_BURST_THRESHOLD
+            if !nak_degraded && !l.loss_degraded { return }
+            if logs {
+                let shown = std.text.fmt_f64_fixed_ties_even(quality, 2)
+                std.Log.log(
+                    .Debug,
+                    LINK_LOG,
+                    "${l.label}: Live -> Degraded (quality=$shown, nak_burst=$burst, loss_degraded=${l.loss_degraded})",
+                )
+            }
+            l.phase = .Degraded
+        }
+        .Degraded => {
+            let nak_recovered = quality >= DEGRADED_QUALITY_THRESHOLD && burst < DEGRADED_NAK_BURST_THRESHOLD
+            if !nak_recovered || l.loss_degraded { return }
+            if logs {
+                let shown = std.text.fmt_f64_fixed_ties_even(quality, 2)
+                std.Log.log(.Debug, LINK_LOG, "${l.label}: Degraded -> Live (quality=$shown)")
+            }
+            l.phase = .Live
+        }
+    }
+}
+
+/// Whether a timed-out link should have its socket rebuilt on this tick. Records the attempt if so.
+pub fn Link.try_begin_reconnect(mut l: Link, now_ms: u64) -> bool needs { std.Log } {
+    if !l.reconnection.should_attempt_reconnect(now_ms) { return false }
+    l.reconnection.record_attempt(l.label, now_ms)
+    true
+}
+
+/// Whether to send the registration again on the current socket on this tick, between two slow
+/// rebuilds. Records it if so.
+pub fn Link.try_begin_probe(mut l: Link, now_ms: u64) -> bool {
+    if !l.reconnection.should_probe(now_ms) { return false }
+    l.reconnection.record_probe(now_ms)
+    true
+}
+
+pub fn Link.reset_startup_grace(mut l: Link, now_ms: u64) { l.reconnection.reset_startup_grace(now_ms) }
+
+/// Builds the REG2 that measures this link for `probe_id`, and restarts the startup grace.
+pub fn Link.probe_reg2_packet(mut l: Link, probe_id: [u8; 256], now_ms: u64) -> Vec<u8> {
+    l.reconnection.reset_startup_grace(now_ms)
+    wire.reg2(probe_id)
+}
+
+/// The receiver has confirmed the link with REG3.
+pub fn Link.on_registered(mut l: Link, now_ms: u64) needs { std.Log } {
+    l.clear_pre_registration_state(now_ms)
+    l.connected = true
+    l.last_received = .Some(now_ms)
+    l.reconnection.mark_established(l.label, now_ms)
+}
+
+/// The receiver has refused the link with REG_ERR.
+pub fn Link.on_registration_error(mut l: Link) {
+    l.connected = false
+    l.last_received = .None
+}
+
+/// Records that something other than a registration packet arrived.
+///
+/// It does not count for a link that was registered once and waits for REG3 again. Counting it would
+/// stop the link from timing out, and then nothing would register it again.
+@inline
+pub fn Link.note_packet_received(mut l: Link, now_ms: u64) {
+    if l.connected || !l.reconnection.is_established() { l.last_received = .Some(now_ms) }
+}
+
+/// Whether the link has been silent for longer than its timeout. A link that has never registered
+/// gets a grace period first.
+@inline
+pub fn Link.is_timed_out(l: Link, now_ms: u64) -> bool {
+    if !l.connected && l.reconnection.in_startup_grace(now_ms) { return false }
+    let .Some(heard_ms) = l.last_received else { return !l.connected }
+    now_ms.saturating_sub(heard_ms) >= l.conn_timeout_ms
+}
+
+/// Drops what piled up before REG3 and starts warming.
+///
+/// Packets sent that early reach a receiver that does not know the link, so they are never
+/// acknowledged and must not count against it.
+pub fn Link.clear_pre_registration_state(mut l: Link, now_ms: u64) needs { std.Log } {
+    let stale = l.packet_log.len()
+    let naks = l.congestion.nak_count
+    if (stale > 0 || naks > 0) && std.Log.enabled(.Debug, LINK_LOG) {
+        std.Log.log(
+            .Debug,
+            LINK_LOG,
+            "${l.label}: clearing pre-registration state ($stale in-flight, $naks NAKs)",
+        )
+    }
+    l.reset_srt_session()
+    l.unproven_sends = 0
+    l.first_unproven_send_ms = 0
+    l.congestion = Congestion {}
+    l.batch.reset()
+    l.quality_cache = QualityCache {}
+    l.phase = .Warming { rtt_probes: 0, entered_ms: now_ms }
+}
+
+/// What every reset clears: the registration, the window, everything in flight and the gates.
+///
+/// A link that returns starts cold, with the default window and nothing in flight, so neither a
+/// longer dwell nor a ramp is owed. The counters of events are totals over its life and stay.
+priv fn Link.reset_core_state(mut l: Link) {
+    l.reset_srt_session()
+    l.connected = false
+    l.window = WINDOW_START
+    l.batch.reset()
+    l.phase = .Registering
+    l.last_ack_or_rtt_sample_ms = 0
+    l.unproven_sends = 0
+    l.first_unproven_send_ms = 0
+    l.stall_gated = false
+    l.stall_latched_since_ms = 0
+    l.stall_recovery_since_ms = 0
+    l.stall_probe_counter = 0
+    l.stall_released_at_ms = 0
+    l.stall_rejoin_backoff = 0
+    l.clear_rejoin_ramp()
+    l.sole_carrier = false
+    l.sole_carrier_since_ms = 0
+    l.sole_carrier_excluded = false
+    l.silence_pulled = false
+    l.silence_pull_on_backlog = false
+}
+
+/// Puts the link out of use at once, as after a send error, until it has registered again. Losses,
+/// round trips and the bitrate are kept.
+pub fn Link.mark_for_recovery(mut l: Link) {
+    l.last_received = .None
+    l.last_keepalive_sent = .None
+    l.rtt.clear_pending_keepalive()
+    l.reset_core_state()
+    l.reconnection.expire_startup_grace()
+}
+
+/// Starts over after the link's socket was replaced. `epoch` must be unique within the process. It
+/// tells readers of the ACK counters to take a new baseline.
+pub fn Link.reset_for_reconnect(mut l: Link, now_ms: u64, epoch: u64) {
+    l.last_received = .None
+    l.reset_core_state()
+    l.srtla_ack_epoch = epoch
+    l.last_srtla_ack_ms = 0
+    l.congestion = Congestion {}
+    l.rtt = Rtt.new()
+    l.bitrate = Bitrate.new(now_ms)
+    l.reconnection.on_socket_rebuilt(now_ms)
+}

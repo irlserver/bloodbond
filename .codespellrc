@@ -1,0 +1,4 @@
+[codespell]
+skip = ./.git,./.blood,./build,./dist,./oracle/rust/target,*.lock
+# Deliberate typos in tests, and "alse" from matching the rest of "false".
+ignore-words-list = clasic,enhancd,alse

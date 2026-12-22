@@ -1,0 +1,198 @@
+/// The bond as the program holds it: every link beside its socket, and what ties them together.
+namespace srtla_send
+
+const UPLINKS_LOG: str = "srtla_send::sender::connections"
+/// Receiver DNS drift is reported once a minute for the whole bond. Every link reconnects on its own
+/// schedule, so a receiver that moved would otherwise print a line per link per attempt.
+priv const DRIFT_WARN_INTERVAL_MS: u64 = 60_000
+
+pub bundle UplinkIo = { NetSys, std.sys.Poll, std.sys.Random, std.Log }
+
+pub linear struct Uplinks {
+    pub host: str
+    pub port: u16
+    /// `links[i]` sends and receives on `sockets[i]`.
+    pub links: Vec<bond.Link>
+    pub sockets: Vec<UplinkSocket>
+    pub registration: bond.Registration
+    pub tracker: bond.SequenceTracker
+    /// The link the previous packet went to.
+    pub last_selected: Option<u64> = .None
+    /// Numbers sockets and link epochs. A number is never used twice, and 0 means none.
+    pub serial: u64 = 0
+    /// When DNS drift was last reported. 0 is never.
+    pub drift_warned_ms: u64 = 0
+}
+
+pub fn Uplinks.new(host: str, port: u16, registration_id: [u8; 256]) -> Uplinks {
+    Uplinks {
+        host: host.clone()
+        port
+        links: []
+        sockets: Vec.new_linear<UplinkSocket>()
+        registration: bond.Registration.new(registration_id)
+        tracker: bond.SequenceTracker.new()
+    }
+}
+
+pub fn Uplinks.close(move u: Uplinks) needs { UplinkIo } {
+    let Uplinks { sockets, .. } = move u
+    Vec.drain_with(move sockets) { move s => s.close() }
+}
+
+priv fn Uplinks.next_serial(mut u: Uplinks) -> u64 {
+    u.serial += 1
+    u.serial
+}
+
+priv fn Uplinks.label(u: Uplinks, ip: std.sys.IpAddr) -> str { "${u.host}:${u.port} via $ip" }
+
+/// The link behind a socket generation, or `.None` once that socket has been replaced.
+@inline
+pub fn Uplinks.index_of_socket(u: Uplinks, generation: u64) -> Option<u64> {
+    for i in 0..u.sockets.len() {
+        if u.sockets[i].generation == generation { return .Some(i) }
+    }
+    .None
+}
+
+fn Uplinks.index_of(u: Uplinks, conn_id: u64) -> Option<u64> {
+    u.links.find_index({ l => l.conn_id == conn_id })
+}
+
+/// Opens a link for every entry the receiver can be reached from, and logs the ones that fail.
+/// Returns the ids of the links added.
+pub fn Uplinks.add(
+    mut u: Uplinks,
+    mut poller: std.sys.Poller,
+    entries: [bond.UplinkEntry],
+    addresses: [std.sys.SocketAddr],
+    now_ms: u64,
+) -> Vec<u64> needs { UplinkIo } {
+    let added: Vec<u64> = []
+    for entry in entries {
+        let generation = u.next_serial()
+        let socket = try { open_watched(entry.ip, addresses, generation, mut poller)? } catch {
+            NotAdded { why } => {
+                std.Log.log(.Warn, UPLINKS_LOG, "failed to add uplink ${entry.ip} -> ${u.host}:${u.port}: $why")
+                continue
+            }
+        }
+        let conn_id = random_u64()
+        let link = bond.Link.new(conn_id, u.label(entry.ip), entry.ip, now_ms, generation)
+        let _ = link.set_link_weight(entry.weight)
+        std.Log.log(.Info, UPLINKS_LOG, "added uplink ${link.label} (weight ${link.link_weight})")
+        u.links.push(move link)
+        u.sockets.push_linear(move socket)
+        added.push(conn_id)
+    }
+    added
+}
+
+/// Why an uplink could not be opened.
+priv struct NotAdded { why: str }
+
+/// Opens a socket on `ip` to the receiver address of its family, and has the poller watch it.
+priv fn open_watched(
+    ip: std.sys.IpAddr, addresses: [std.sys.SocketAddr], generation: u64, mut poller: std.sys.Poller,
+) -> UplinkSocket needs { UplinkIo } fails { NotAdded } {
+    let remote = try { select_remote_for_source(addresses, ip)? } catch {
+        NoAddressForSource { source } => fail NotAdded { why: NoAddressForSource { source }.text() }
+    }
+    let socket = try { UplinkSocket.open(ip, remote, generation)? } catch { e => fail NotAdded { why: e.text() } }
+    errdefer socket.close()
+    try { socket.register(mut poller)? } catch {
+        std.sys.IoError { kind, path } => fail NotAdded { why: io_error_text(std.sys.IoError { kind, path }) }
+    }
+    move socket
+}
+
+/// Takes link `i` out of the bond, with everything that still points at it.
+pub fn Uplinks.remove(mut u: Uplinks, mut poller: std.sys.Poller, i: u64) needs { UplinkIo } {
+    let .Some(link) = u.links.try_remove(i) else { return }
+    u.tracker.remove_connection(link.conn_id)
+    let .Some(socket) = u.sockets.try_remove(i) else { return }
+    socket.deregister(mut poller)
+    socket.close()
+}
+
+/// Resets link `i` after a send failed or its socket could not be rebuilt.
+///
+/// The tracker must forget the link as well: it would otherwise charge later NAKs to a link that no
+/// longer remembers sending the packets.
+pub fn Uplinks.recover(mut u: Uplinks, i: u64) {
+    u.links[i].mark_for_recovery()
+    u.tracker.remove_connection(u.links[i].conn_id)
+}
+
+/// Gives link `i` a new socket towards its current remote and resets its protocol state. If that
+/// fails the old socket stays.
+pub fn Uplinks.rebuild_socket(mut u: Uplinks, mut poller: std.sys.Poller, i: u64, now_ms: u64) needs { UplinkIo } fails { SocketFailure } {
+    let generation = u.next_serial()
+    u.sockets[i].rebuild(u.links[i].local_ip, generation, mut poller)?
+    u.links[i].reset_for_reconnect(now_ms, generation)
+    u.tracker.remove_connection(u.links[i].conn_id)
+}
+
+/// Every receiver address the links send to, without repeats, in link order.
+pub fn Uplinks.pinned_remotes(u: Uplinks) -> Vec<std.sys.SocketAddr> {
+    let pinned: Vec<std.sys.SocketAddr> = []
+    for i in 0..u.sockets.len() {
+        if !pinned.contains(u.sockets[i].remote) { pinned.push(u.sockets[i].remote) }
+    }
+    pinned
+}
+
+/// Sets every link's weight from the list. A link the list does not name goes back to 1.
+pub fn Uplinks.apply_weights(mut u: Uplinks, entries: [bond.UplinkEntry]) needs { std.Log } {
+    for link in mut u.links {
+        if link.set_link_weight(bond.weight_for(entries, link.local_ip)) is .Some(previous) {
+            std.Log.log(.Info, UPLINKS_LOG, "uplink ${link.label} weight $previous -> ${link.link_weight}")
+        }
+    }
+}
+
+/// Whether an uplink on `ip` has an address in its own family to send to.
+pub fn can_reach(addresses: [std.sys.SocketAddr], ip: std.sys.IpAddr) -> bool {
+    (try select_remote_for_source(addresses, ip)) is .Ok
+}
+
+/// Whether the host name no longer answers with `pinned`. An empty answer says nothing.
+pub fn drifted(pinned: std.sys.SocketAddr, fresh: [std.sys.SocketAddr]) -> bool {
+    !fresh.is_empty() && !fresh.any({ a => a == pinned })
+}
+
+/// Whether the receiver has moved: the name answers, and with none of the addresses in use. One
+/// address still listed means the zone only reordered its answer.
+pub fn receiver_moved(pinned: [std.sys.SocketAddr], fresh: [std.sys.SocketAddr]) -> bool {
+    !pinned.is_empty() && pinned.all({ p => drifted(p, fresh) })
+}
+
+pub fn join_addresses(addresses: [std.sys.SocketAddr]) -> str {
+    std.text.join([a.text() for a in addresses], ", ")
+}
+
+/// Reports a receiver that moved while one link reconnected, and changes nothing.
+///
+/// Registration ties the whole bond to one receiver instance, so moving this link alone would split
+/// the bond in two. The bond moves together, and only once every link is dead: see `rehome.blood`.
+pub fn Uplinks.note_drift_answer(
+    mut u: Uplinks,
+    pinned: std.sys.SocketAddr,
+    answer: Result<Vec<std.sys.SocketAddr>, SocketFailure>,
+    now_ms: u64,
+) needs { std.Log } {
+    match answer {
+        .Err(e) => std.Log.log(.Debug, UPLINKS_LOG, "could not re-resolve ${u.host} on reconnect (${e.text()}); keeping $pinned")
+        .Ok(fresh) => {
+            if !drifted(pinned, fresh) { return }
+            if u.drift_warned_ms != 0 && now_ms.saturating_sub(u.drift_warned_ms) < DRIFT_WARN_INTERVAL_MS { return }
+            u.drift_warned_ms = std.num.max(now_ms, 1)
+            std.Log.log(
+                .Warn
+                UPLINKS_LOG
+                "receiver DNS drift: ${u.host} no longer resolves to $pinned (now ${join_addresses(fresh)}); keeping the current address because the bond is registered against this receiver instance"
+            )
+        }
+    }
+}

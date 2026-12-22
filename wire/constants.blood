@@ -1,0 +1,51 @@
+/// Wire constants shared with `srtla_rec` and libsrt. Changing one breaks interoperability.
+namespace wire
+
+pub const SRTLA_KEEPALIVE: u16 = 0x9000
+pub const SRTLA_ACK: u16 = 0x9100
+pub const SRTLA_REG1: u16 = 0x9200
+pub const SRTLA_REG2: u16 = 0x9201
+pub const SRTLA_REG3: u16 = 0x9202
+pub const SRTLA_REG_ERR: u16 = 0x9210
+pub const SRTLA_REG_NGP: u16 = 0x9211
+pub const SRTLA_REG_NAK: u16 = 0x9212
+
+pub const SRT_HANDSHAKE: u16 = 0x8000
+pub const SRT_ACK: u16 = 0x8002
+pub const SRT_NAK: u16 = 0x8003
+pub const SRT_SHUTDOWN: u16 = 0x8005
+
+/// Bytes before the control information field of every SRT control packet.
+pub const SRT_CONTROL_HEADER_LEN: u64 = 16
+pub const SRT_HANDSHAKE_CIF_LEN: u64 = 48
+
+/// Bytes in a bond id. The sender picks the first half, the receiver the second.
+pub const ID_LEN: u64 = 256
+pub const REG1_LEN: u64 = 258
+pub const REG2_LEN: u64 = 258
+pub const REG3_LEN: u64 = 2
+
+/// Largest datagram carried in either direction.
+pub const MTU: u64 = 1500
+
+pub const CONN_TIMEOUT_MS: u64 = 5_000
+pub const REG2_TIMEOUT_MS: u64 = 4_000
+pub const REG3_TIMEOUT_MS: u64 = 4_000
+/// How long a link may stay quiet before it owes the receiver a keepalive.
+pub const IDLE_MS: u64 = 1_000
+
+/// Congestion window bounds in packets. The window itself is kept in units of 1/`WINDOW_MULT`.
+pub const WINDOW_MIN: i32 = 1
+pub const WINDOW_DEF: i32 = 20
+pub const WINDOW_MAX: i32 = 60
+pub const WINDOW_MULT: i32 = 1000
+pub const WINDOW_DECR: i32 = 100
+pub const WINDOW_INCR: i32 = 30
+
+pub const PACKET_LOG_SIZE: u64 = 256
+
+pub const KEEPALIVE_LEN: u64 = 10
+pub const KEEPALIVE_EXT_LEN: u64 = 38
+/// Marks the link report that extends a keepalive.
+pub const KEEPALIVE_EXT_MAGIC: u16 = 0xc01f
+pub const KEEPALIVE_EXT_VERSION: u16 = 0x0001

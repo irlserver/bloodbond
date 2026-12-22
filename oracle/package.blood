@@ -1,0 +1,10 @@
+/// Runs the scheduler through a simulated network and prints what it did, for comparison with the
+/// same script driven through the Rust sender's core (`rust/`).
+Package {
+    name: "oracle"
+    entry: "oracle.main"
+    deps: [
+        Dep { name: "wire", source: .Path { path: "../wire" } }
+        Dep { name: "bond", source: .Path { path: "../bond" } }
+    ]
+}

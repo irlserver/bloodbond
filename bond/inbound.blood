@@ -1,0 +1,69 @@
+/// Reads one datagram an uplink received.
+namespace bond
+
+priv const INBOUND_LOG: str = "srtla_send::sender::uplink_recv"
+
+/// Updates `link` and the registration from one datagram, and reports what is left to do.
+///
+/// `has_client` says whether an encoder is known. Without one nothing is forwarded, and the ACK and
+/// NAK copies are not remembered as forwarded either.
+pub fn receive(
+    mut link: Link,
+    mut reg: Registration,
+    mut dedup: ClientDedup,
+    data: [u8],
+    has_client: bool,
+    now_ms: u64,
+) -> Incoming needs { std.Log } {
+    let incoming = Incoming {}
+    let .Some(kind) = wire.packet_type(data) else { return incoming }
+
+    if reg.process_registration_packet(link.conn_id, data, now_ms) is .Some(event) {
+        match event {
+            .RegNgp => incoming.reg1_send = reg.reg1_if_ngp_immediate(link.conn_id, now_ms)
+            .Reg3 => link.on_registered(now_ms)
+            .RegErr => link.on_registration_error()
+            .Reg2 => {}
+        }
+        return incoming
+    }
+
+    link.note_packet_received(now_ms)
+    match kind {
+        wire.SRT_ACK => {
+            if wire.parse_srt_ack(data) is .Some(ack) { incoming.ack_numbers.push(ack) }
+            incoming.forward_to_client = has_client && dedup.should_forward_ack(data, now_ms)
+        }
+        wire.SRT_NAK => {
+            incoming.nak_numbers = wire.parse_srt_nak(data)
+            let count = incoming.nak_numbers.len()
+            if count > 0 && std.Log.enabled(.Debug, INBOUND_LOG) {
+                std.Log.log(.Debug, INBOUND_LOG, "📦 NAK received from ${link.label}: $count sequences", [])
+            }
+            incoming.forward_to_client = has_client && dedup.should_forward_nak(data, now_ms)
+        }
+        wire.SRTLA_ACK => {
+            incoming.srtla_ack_numbers = wire.parse_srtla_ack(data)
+            let count = incoming.srtla_ack_numbers.len()
+            if count > 0 && std.Log.enabled(.Debug, INBOUND_LOG) {
+                std.Log.log(.Debug, INBOUND_LOG, "🎯 SRTLA ACK received from ${link.label}: $count sequences", [])
+            }
+        }
+        wire.SRT_HANDSHAKE => {
+            // Only a response counts. A request crossing the other way is the encoder's proposal,
+            // while the responder has already settled on the larger of the two delays.
+            if wire.parse_handshake_latency(data) is .Some(hs)
+                && hs.is_response
+                && hs.receive_ms is .Some(receive_ms) {
+                if std.Log.enabled(.Debug, INBOUND_LOG) {
+                    std.Log.log(.Debug, INBOUND_LOG, "${link.label}: SRT peer declared a ${receive_ms}ms receive buffer", [])
+                }
+                incoming.negotiated_latency_ms = .Some(receive_ms)
+            }
+            incoming.forward_to_client = has_client
+        }
+        wire.SRTLA_KEEPALIVE => link.handle_keepalive_echo(data, now_ms)
+        _ => incoming.forward_to_client = has_client
+    }
+    incoming
+}

@@ -1,0 +1,204 @@
+/// One uplink of the bond: everything the scheduler knows about it, and nothing about its socket.
+namespace bond
+
+/// Where a link is in its life. A phase weights a link's score instead of removing the link. The
+/// exception is `Registering`: the receiver has not sent REG3 yet and would discard data.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Registering
+    /// Registered, with a round-trip estimate only a sample or two old.
+    Warming { rtt_probes: u32, entered_ms: u64 }
+    Live
+    /// Still used, but its loss or quality says to prefer another link.
+    Degraded
+}
+
+/// Whether data may be sent in this phase.
+@inline
+pub fn Phase.is_schedulable(p: Phase) -> bool { !(p is .Registering) }
+
+/// What the phase multiplies a link's score by. `Degraded` costs nothing here, because the quality
+/// multiplier and the admission gates already charge for it.
+@inline
+pub fn Phase.weight(p: Phase) -> f64 {
+    match p { .Registering => 0.0, .Warming { .. } => 0.8, .Live | .Degraded => 1.0 }
+}
+
+/// The name used in statistics and logs.
+pub fn Phase.text(p: Phase) -> str {
+    match p {
+        .Registering => "registering"
+        .Warming { rtt_probes, .. } => "warming($rtt_probes)"
+        .Live => "live"
+        .Degraded => "degraded"
+    }
+}
+
+/// How long a quality multiplier is reused. Computing it takes an exponential, which is too much for
+/// every packet.
+pub const QUALITY_CACHE_INTERVAL_MS: u64 = 50
+
+/// The quality multiplier, recomputed at most every `QUALITY_CACHE_INTERVAL_MS`.
+@derive(Copy, Show)
+pub struct QualityCache {
+    pub multiplier: f64 = 1.0
+    pub calculated_ms: u64 = 0
+}
+
+/// One duplicate probe that has not been answered.
+@derive(Copy, Eq, Show)
+pub struct Probe {
+    /// When this sequence was last sent on this link.
+    pub sent_ms: u64
+    /// Whether it was probed more than once, so its ACK cannot say which copy it answers.
+    pub ambiguous: bool
+}
+
+/// A loss report for a first send that has not been charged to the link yet.
+@derive(Copy, Eq, Show)
+pub struct PendingNak {
+    pub sent_ms: u64
+    pub nak_ms: u64
+}
+
+/// What the once-a-second classifiers decided about a link.
+@derive(Copy, Eq, Show)
+pub struct TickSignals {
+    pub weak: bool = false
+    /// Whether the link is weak because it is late, rather than because it carries a small share.
+    pub weak_for_delay: bool = false
+    pub cc_backing_off: bool = false
+    pub cc_target_bps: u64 = 0
+    pub loss_degraded: bool = false
+}
+
+pub struct Link {
+    pub conn_id: u64
+    pub local_ip: std.sys.IpAddr
+    pub label: str
+    pub connected: bool = false
+    /// Congestion window in units of 1/`wire.WINDOW_MULT` packets.
+    pub window: i32 = WINDOW_START
+    pub in_flight_packets: i32 = 0
+
+    /// Sequences sent and not yet settled, with their send time. `.None` marks a resend, whose ACK
+    /// may answer an earlier copy and so times nothing.
+    pub packet_log: Map<i32, Option<u64>>
+    /// Duplicate probes, kept apart because a cumulative ACK earned by another link would otherwise
+    /// delete them before this link's own ACK arrives.
+    pub probe_log: Map<i32, Probe>
+    /// Loss reports waiting for this link's own ACKs to say whether the packet was lost or only
+    /// reordered.
+    pub pending_naks: Map<i32, PendingNak>
+    /// Highest cumulatively acknowledged sequence, or `NO_ACK_YET`.
+    pub highest_acked_seq: i32 = NO_ACK_YET
+
+    pub last_received: Option<u64> = .None
+    pub last_keepalive_sent: Option<u64> = .None
+    /// Last proof that this path delivers: an ACK this link earned or a keepalive echo. 0 is never.
+    pub last_ack_or_rtt_sample_ms: u64 = 0
+    /// Payload packets handed over since that proof.
+    pub unproven_sends: u32 = 0
+    pub first_unproven_send_ms: u64 = 0
+
+    /// Held out of the current selection by the stall guard.
+    pub stall_gated: bool = false
+    /// When the stall latch engaged. 0 is not latched.
+    pub stall_latched_since_ms: u64 = 0
+    /// Start of the unbroken run of delivery proof that will release the latch. 0 is no run.
+    pub stall_recovery_since_ms: u64 = 0
+    pub stall_gate_events: u64 = 0
+    pub stall_probe_counter: u32 = 0
+    /// When the latch last released. 0 is never.
+    pub stall_released_at_ms: u64 = 0
+    /// Multiplier on the rejoin dwell. 0 and 1 both mean once.
+    pub stall_rejoin_backoff: u32 = 0
+    pub stall_rejoin_ramp_start_ms: u64 = 0
+    pub stall_rejoin_ramp_ms: u64 = 0
+    pub stall_rejoin_ramp_from_stall_gate: bool = false
+
+    /// Elected to carry the payload while every link is gated on quality.
+    pub sole_carrier: bool = false
+    pub sole_carrier_since_ms: u64 = 0
+    pub sole_carrier_excluded: bool = false
+    pub sole_carrier_elections: u64 = 0
+
+    /// Loaded, yet nothing at all has arrived for a short window.
+    pub silence_pulled: bool = false
+    pub silence_pull_on_backlog: bool = false
+    pub silence_pulls: u64 = 0
+
+    pub data_packets_queued_total: u64 = 0
+    pub srtla_ack_entries_total: u64 = 0
+    pub last_srtla_ack_ms: u64 = 0
+    /// Unique within the process, and new whenever the link or its socket is.
+    pub srtla_ack_epoch: u64
+
+    /// Copied from the settings on every selection.
+    pub conn_timeout_ms: u64 = wire.CONN_TIMEOUT_MS
+    pub delay_budget_ms: u32 = 0
+
+    pub rtt: Rtt
+    pub congestion: Congestion
+    pub bitrate: Bitrate
+    pub reconnection: Reconnection
+    pub quality_cache: QualityCache
+    pub batch: Batch
+    pub phase: Phase = .Registering
+
+    pub weak: bool = false
+    pub weak_for_delay: bool = false
+    /// Held out of the current selection on quality grounds.
+    pub quality_excluded: bool = false
+    pub cc_backing_off: bool = false
+    pub cc_target_bps: u64 = 0
+    pub loss_degraded: bool = false
+    /// Operator weight from the IP list. It is configuration, so no reset clears it.
+    pub link_weight: u8 = LINK_WEIGHT_MIN
+}
+
+/// A link that has not registered yet. `epoch` must be unique within the process.
+pub fn Link.new(conn_id: u64, move label: str, local_ip: std.sys.IpAddr, now_ms: u64, epoch: u64) -> Link {
+    Link {
+        conn_id
+        local_ip
+        label
+        packet_log: Map.with_capacity(wire.PACKET_LOG_SIZE)
+        probe_log: Map.new()
+        pending_naks: Map.new()
+        srtla_ack_epoch: epoch
+        rtt: Rtt.new()
+        congestion: Congestion {}
+        bitrate: Bitrate.new(now_ms)
+        reconnection: Reconnection.new_with_grace(now_ms)
+        quality_cache: QualityCache {}
+        batch: Batch.new()
+    }
+}
+
+/// Takes over what the classifiers decided on this tick.
+pub fn Link.apply_tick_signals(mut l: Link, signals: TickSignals) {
+    l.weak = signals.weak
+    l.weak_for_delay = signals.weak_for_delay
+    l.cc_backing_off = signals.cc_backing_off
+    l.cc_target_bps = signals.cc_target_bps
+    l.loss_degraded = signals.loss_degraded
+}
+
+/// The smoothed round trip in milliseconds, or 0 before the first sample.
+@inline
+pub fn Link.get_smooth_rtt_ms(l: Link) -> f64 { l.rtt.smooth_rtt_ms() }
+
+/// Whether data may be sent on the link in its current phase.
+@inline
+pub fn Link.is_schedulable(l: Link) -> bool { l.phase.is_schedulable() }
+
+/// The link's quality multiplier, taken from `compute` when the cached one is too old.
+@inline
+pub fn Link.cached_quality_multiplier(mut l: Link, now_ms: u64, compute: (Link, u64) -> f64) -> f64 {
+    if now_ms.saturating_sub(l.quality_cache.calculated_ms) >= QUALITY_CACHE_INTERVAL_MS {
+        let multiplier = compute(l, now_ms)
+        l.quality_cache = QualityCache { multiplier, calculated_ms: now_ms }
+    }
+    l.quality_cache.multiplier
+}

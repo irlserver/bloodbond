@@ -1,0 +1,71 @@
+/// What one datagram from the receiver does to the link it came in on.
+namespace bond
+
+priv fn control_packet(kind: u16, stamp: u32, word: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    p.push_u16_be(kind)
+    p.push_bytes([0u8; 2])
+    p.push_u32_be(stamp)
+    p.push_bytes([0u8; 8])
+    p.push_u32_be(word)
+    p
+}
+
+priv struct Inbox { reg: Registration, dedup: ClientDedup }
+
+priv fn Inbox.new() -> Inbox { Inbox { reg: Registration.new([1u8; 256]), dedup: ClientDedup.new() } }
+
+priv fn Inbox.read(mut b: Inbox, mut l: Link, packet: [u8], now_ms: u64) -> Incoming {
+    provide { std.Log.Null } { receive(mut l, mut b.reg, mut b.dedup, packet, true, now_ms) }
+}
+
+test "copies on three links reach the encoder once, and every link's bookkeeping" {
+    let links = test_links(3, 1_000)
+    let b = Inbox.new()
+    let (ack, nak) = (control_packet(wire.SRT_ACK, 1, 100), control_packet(wire.SRT_NAK, 0, 500))
+    for i in 0..3 {
+        links[i].last_received = .None
+        let got = b.read(mut links[i], ack, 2_000)
+        assert got.ack_numbers == [100] && got.forward_to_client == (i == 0)
+        let got = b.read(mut links[i], nak, 2_000)
+        assert got.nak_numbers == [500] && got.forward_to_client == (i == 0)
+        assert links[i].last_received == .Some(2_000)
+    }
+    assert b.read(mut links[0], control_packet(wire.SRT_ACK, 2, 100), 2_000).forward_to_client
+}
+
+test "without an encoder nothing is forwarded, and the copy is not remembered as forwarded" {
+    let l = test_link(1_000)
+    let b = Inbox.new()
+    let ack = control_packet(wire.SRT_ACK, 1, 100)
+    let got = provide { std.Log.Null } { receive(mut l, mut b.reg, mut b.dedup, ack, false, 2_000) }
+    assert !got.forward_to_client && got.ack_numbers == [100]
+    assert b.read(mut l, ack, 2_000).forward_to_client
+}
+
+test "a datagram from the receiver does not rescue a link that waits to register again" {
+    for packet in [control_packet(wire.SRT_ACK, 1, 100), wire.keepalive(2_000)] {
+        let l = test_link(1_000)
+        l.mark_for_recovery()
+        let b = Inbox.new()
+        let _ = b.read(mut l, packet, 2_000)
+        assert l.is_timed_out(2_000)
+    }
+}
+
+test "a datagram too short to have a type changes nothing" {
+    let l = test_link(1_000)
+    let b = Inbox.new()
+    let got = b.read(mut l, [0x80], 2_000)
+    assert !got.forward_to_client && l.last_received == .Some(1_000)
+}
+
+test "what the encoder should see passes, what is between us and the receiver does not" {
+    let l = test_link(1_000)
+    let b = Inbox.new()
+    assert !b.read(mut l, wire.srtla_ack([7, 8]), 2_000).forward_to_client
+    assert b.read(mut l, wire.srtla_ack([7, 8]), 2_000).srtla_ack_numbers == [7, 8]
+    assert !b.read(mut l, wire.keepalive(1_990), 2_000).forward_to_client
+    assert b.read(mut l, control_packet(wire.SRT_HANDSHAKE, 0, 0), 2_000).forward_to_client
+    assert b.read(mut l, control_packet(0x8005, 0, 0), 2_000).forward_to_client
+}

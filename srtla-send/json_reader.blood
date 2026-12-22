@@ -1,0 +1,391 @@
+/// Reading JSON.
+///
+/// Clients log the text of a parse error, so the wording and the column are part of the protocol. A
+/// general JSON reader words its errors its own way, which is why this one exists.
+namespace srtla_send
+
+/// What is wrong with a line, and how many bytes of it had been read.
+pub struct JsonError { pub problem: str, pub column: u64 }
+
+pub fn JsonError.to_text(e: JsonError) -> str { "${e.problem} at line 1 column ${e.column}" }
+
+/// The text being read, and how much of it has been.
+pub struct JsonReader { text: [u8], at: u64 = 0 }
+
+priv const EOF_IN_VALUE: str = "EOF while parsing a value"
+priv const EOF_IN_STRING: str = "EOF while parsing a string"
+priv const EOF_IN_OBJECT: str = "EOF while parsing an object"
+priv const EOF_IN_LIST: str = "EOF while parsing a list"
+priv const BAD_NUMBER: str = "invalid number"
+priv const BIG_NUMBER: str = "number out of range"
+priv const NO_VALUE: str = "expected value"
+
+/// An error about the bytes read so far.
+pub fn JsonReader.behind(r: JsonReader, problem: str) -> JsonError {
+    JsonError { problem: problem.clone(), column: r.at }
+}
+
+/// An error about the next byte.
+pub fn JsonReader.ahead(r: JsonReader, problem: str) -> JsonError {
+    JsonError { problem: problem.clone(), column: std.num.min(r.at + 1, r.text.len()) }
+}
+
+priv fn JsonReader.peek(r: JsonReader) -> Option<u8> {
+    if r.at < r.text.len() { .Some(r.text[r.at]) } else { .None }
+}
+
+/// The next byte, or 0 at the end.
+pub fn JsonReader.peek_byte(r: JsonReader) -> u8 { r.peek() ?? 0 }
+
+priv fn JsonReader.next(mut r: JsonReader) -> Option<u8> {
+    let c = r.peek()?
+    r.at += 1
+    .Some(c)
+}
+
+/// Skips white space and returns what follows it, unread.
+pub fn JsonReader.skip_space(mut r: JsonReader) -> Option<u8> {
+    while r.peek() is .Some(c) {
+        if !(c == ' ' || c == '\t' || c == '\n' || c == '\r') { return .Some(c) }
+        r.at += 1
+    }
+    .None
+}
+
+priv fn JsonReader.word(mut r: JsonReader, rest: [u8]) fails { JsonError } {
+    for want in rest {
+        let .Some(c) = r.next() else { fail r.behind(EOF_IN_VALUE) }
+        if c != want { fail r.behind("expected ident") }
+    }
+}
+
+priv fn is_json_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `n * 10 + digit`, or `.None` past the largest `u64`.
+priv fn append_json_digit(n: u64, digit: u8) -> Option<u64> {
+    let d = (digit - '0').to_u64()
+    if n > (std.u64.MAX - d) / 10 { .None } else { .Some(n * 10 + d) }
+}
+
+/// Reads a number whose sign has been consumed. One that does not fit an integer becomes a float.
+priv fn JsonReader.number(mut r: JsonReader, negative: bool) -> Json fails { JsonError } {
+    let .Some(first) = r.next() else { fail r.behind(EOF_IN_VALUE) }
+    if !is_json_digit(first) { fail r.behind(BAD_NUMBER) }
+    let digits = (first - '0').to_u64()
+    if first == '0' {
+        if is_json_digit(r.peek_byte()) { fail r.ahead(BAD_NUMBER) }
+    } else {
+        while is_json_digit(r.peek_byte()) {
+            let .Some(more) = append_json_digit(digits, r.peek_byte()) else {
+                let dropped = r.skip_digits()
+                return .Float(r.fraction(negative, digits, dropped)?)
+            }
+            r.at += 1
+            digits = more
+        }
+    }
+    let c = r.peek_byte()
+    if c == '.' || c == 'e' || c == 'E' { return .Float(r.fraction(negative, digits, 0)?) }
+    if !negative { return .Uint(digits) }
+    let value = 0i64.wrapping_sub(digits.cast_signed())
+    if value >= 0 { .Float(-digits.to_f64()) } else { .Int(value) }
+}
+
+/// Reads past digits and returns how many there were.
+priv fn JsonReader.skip_digits(mut r: JsonReader) -> i64 {
+    let from = r.at
+    while is_json_digit(r.peek_byte()) { r.at += 1 }
+    (r.at - from).to_i64()
+}
+
+/// The rest of a number whose digits so far stand for `digits` times ten to the `exponent`. Digits
+/// past what a `u64` holds count for their place only.
+priv fn JsonReader.fraction(mut r: JsonReader, negative: bool, digits: u64, exponent: i64) -> f64 fails { JsonError } {
+    let sum = digits
+    let scale = exponent
+    if r.peek_byte() == '.' {
+        r.at += 1
+        let from = r.at
+        let full = false
+        while !full && is_json_digit(r.peek_byte()) {
+            if append_json_digit(sum, r.peek_byte()) is .Some(more) {
+                r.at += 1
+                sum = more
+                scale -= 1
+            } else {
+                full = true
+                let _ = r.skip_digits()
+            }
+        }
+        if r.at == from { fail r.ahead(if r.peek() is .None { EOF_IN_VALUE } else { BAD_NUMBER }) }
+    }
+    let c = r.peek_byte()
+    if c == 'e' || c == 'E' {
+        r.at += 1
+        let sign = r.peek_byte()
+        if sign == '+' || sign == '-' { r.at += 1 }
+        let .Some(first) = r.next() else { fail r.behind(EOF_IN_VALUE) }
+        if !is_json_digit(first) { fail r.behind(BAD_NUMBER) }
+        let power = (first - '0').to_i64()
+        while is_json_digit(r.peek_byte()) {
+            power = power * 10 + (r.peek_byte() - '0').to_i64()
+            r.at += 1
+            if power > MAX_JSON_EXPONENT {
+                if sum != 0 && sign != '-' { fail r.behind(BIG_NUMBER) }
+                let _ = r.skip_digits()
+                return if negative { -0.0 } else { 0.0 }
+            }
+        }
+        scale = std.num.clamp(if sign == '-' { scale - power } else { scale + power }, -MAX_JSON_EXPONENT - 1, MAX_JSON_EXPONENT)
+    }
+    let .Some(value) = scale_json_float(sum.to_f64(), scale) else { fail r.behind(BIG_NUMBER) }
+    if negative { -value } else { value }
+}
+
+priv const MAX_JSON_EXPONENT: i64 = 2_147_483_647
+
+/// `x` times ten to the `exponent`, or `.None` past the largest float.
+priv fn scale_json_float(x: f64, exponent: i64) -> Option<f64> {
+    let value = x
+    let left = exponent
+    while left < -308 && value != 0.0 {
+        value = value / 1e308
+        left += 308
+    }
+    if value == 0.0 { return .Some(0.0) }
+    if left > 308 { return .None }
+    let power = std.num.parse_f64("1e${left.abs()}") ?? 1.0
+    if left < 0 { return .Some(value / power) }
+    value = value * power
+    if value > std.f64.MAX { .None } else { .Some(value) }
+}
+
+/// Reads a string whose opening quote has been consumed.
+pub fn JsonReader.string(mut r: JsonReader) -> str fails { JsonError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let from = r.at
+        r.skip_plain()
+        out.push_bytes(r.text[from..r.at])
+        let .Some(c) = r.next() else { fail r.behind(EOF_IN_STRING) }
+        if c == '"' { return std.text.from_utf8_lossy(out) }
+        if c != '\\' { fail r.behind(CONTROL_IN_STRING) }
+        r.escape(mut out)?
+    }
+}
+
+priv const CONTROL_IN_STRING: str = "control character (\\u0000-\\u001F) found while parsing a string"
+
+/// Moves to the next quote, backslash or control character.
+priv fn JsonReader.skip_plain(mut r: JsonReader) {
+    while r.peek() is .Some(c) {
+        if c == '"' || c == '\\' || c < 0x20 { return }
+        r.at += 1
+    }
+}
+
+/// Reads an escape whose backslash has been consumed, and appends what it stands for.
+priv fn JsonReader.escape(mut r: JsonReader, mut out: std.bytes.Bytes) fails { JsonError } {
+    let .Some(c) = r.next() else { fail r.behind(EOF_IN_STRING) }
+    match c {
+        '"' | '\\' | '/' => out.push_byte(c)
+        'b' => out.push_byte(8)
+        'f' => out.push_byte(12)
+        'n' => out.push_byte('\n')
+        'r' => out.push_byte('\r')
+        't' => out.push_byte('\t')
+        'u' => {
+            let scalar = r.unicode_escape()?
+            let text = ""
+            std.text.push_char(mut text, std.text.Char(scalar))
+            out.push_str(text)
+        }
+        _ => fail r.behind("invalid escape")
+    }
+}
+
+/// The scalar of a `\u` escape, reading the second half of a surrogate pair too.
+priv fn JsonReader.unicode_escape(mut r: JsonReader) -> u32 fails { JsonError } {
+    let high = r.hex4()?
+    if high >= 0xdc00 && high <= 0xdfff { fail r.behind(LONE_SURROGATE) }
+    if high < 0xd800 || high > 0xdbff { return high }
+    for want in b"\\u" {
+        let .Some(c) = r.next() else { fail r.behind(EOF_IN_STRING) }
+        if c != want { fail r.behind("unexpected end of hex escape") }
+    }
+    let low = r.hex4()?
+    if low < 0xdc00 || low > 0xdfff { fail r.behind(LONE_SURROGATE) }
+    0x1_0000 + ((high - 0xd800) << 10 | low - 0xdc00)
+}
+
+priv const LONE_SURROGATE: str = "lone leading surrogate in hex escape"
+
+priv fn JsonReader.hex4(mut r: JsonReader) -> u32 fails { JsonError } {
+    if r.text.len() - r.at < 4 {
+        r.at = r.text.len()
+        fail r.behind(EOF_IN_STRING)
+    }
+    r.at += 4
+    let .Some(value) = std.json.decode_hex4(r.text, r.at - 4) else { fail r.behind("invalid escape") }
+    value
+}
+
+/// Reads one value. `room` is how many containers may be open inside each other in it.
+pub fn JsonReader.value(mut r: JsonReader, room: u64) -> Json fails { JsonError } {
+    let .Some(c) = r.skip_space() else { fail r.ahead(EOF_IN_VALUE) }
+    if is_json_digit(c) { return r.number(false)? }
+    if (c == '[' || c == '{') && room == 0 { fail r.ahead("recursion limit exceeded") }
+    if c is '[' | '{' | '"' | '-' | 'n' | 't' | 'f' { r.at += 1 }
+    match c {
+        '-' => r.number(true)?
+        'n' => { r.word(b"ull")?; .Null }
+        't' => { r.word(b"rue")?; .Bool(true) }
+        'f' => { r.word(b"alse")?; .Bool(false) }
+        '"' => .Str(r.string()?)
+        '[' => {
+            let items: Vec<Json> = []
+            while r.has_item(items.is_empty())? { items.push(r.value(room - 1)?) }
+            .List(items)
+        }
+        '{' => {
+            let members: Vec<JsonMember> = []
+            while r.has_key(members.is_empty())? {
+                let key = r.string()?
+                r.colon()?
+                members.push(JsonMember { key, value: r.value(room - 1)? })
+            }
+            .Object(members)
+        }
+        _ => fail r.ahead(NO_VALUE)
+    }
+}
+
+/// Moves to the next item of a list, or past the end of the list.
+pub fn JsonReader.has_item(mut r: JsonReader, first: bool) -> bool fails { JsonError } {
+    let .Some(c) = r.skip_space() else { fail r.ahead(EOF_IN_LIST) }
+    if c == ']' {
+        r.at += 1
+        return false
+    }
+    if first { return true }
+    if c != ',' { fail r.ahead("expected `,` or `]`") }
+    r.at += 1
+    let .Some(next) = r.skip_space() else { fail r.ahead(EOF_IN_VALUE) }
+    if next == ']' { fail r.ahead("trailing comma") }
+    true
+}
+
+/// Moves past the opening quote of the next key, or past the end of the object.
+pub fn JsonReader.has_key(mut r: JsonReader, first: bool) -> bool fails { JsonError } {
+    let .Some(c) = r.skip_space() else { fail r.ahead(EOF_IN_OBJECT) }
+    if c == '}' {
+        r.at += 1
+        return false
+    }
+    if !first {
+        if c != ',' { fail r.ahead("expected `,` or `}`") }
+        r.at += 1
+        let .Some(next) = r.skip_space() else { fail r.ahead(EOF_IN_VALUE) }
+        if next == '}' { fail r.ahead("trailing comma") }
+        c = next
+    }
+    if c != '"' { fail r.ahead("key must be a string") }
+    r.at += 1
+    true
+}
+
+pub fn JsonReader.colon(mut r: JsonReader) fails { JsonError } {
+    let .Some(c) = r.skip_space() else { fail r.ahead(EOF_IN_OBJECT) }
+    if c != ':' { fail r.ahead("expected `:`") }
+    r.at += 1
+}
+
+/// Checks one value without keeping it. Nesting is not limited here, so an open container costs a
+/// byte and not a call.
+pub fn JsonReader.skip_value(mut r: JsonReader) fails { JsonError } {
+    let open: Vec<u8> = []
+    loop {
+        let .Some(c) = r.skip_space() else { fail r.ahead(EOF_IN_VALUE) }
+        let opened = c == '[' || c == '{'
+        if opened {
+            r.at += 1
+            open.push(c)
+        } else {
+            r.skip_scalar(c)?
+        }
+        if !r.skip_to_next(mut open, opened)? { return }
+    }
+}
+
+/// Moves on to the next value inside the innermost open container, closing the ones that end.
+/// Returns false once none is open. `fresh` says the innermost one has just been opened.
+priv fn JsonReader.skip_to_next(mut r: JsonReader, mut open: Vec<u8>, fresh: bool) -> bool fails { JsonError } {
+    let empty = fresh
+    while open.len() > 0 {
+        let is_list = open[open.len() - 1] == '['
+        let .Some(c) = r.skip_space() else { fail r.ahead(if is_list { EOF_IN_LIST } else { EOF_IN_OBJECT }) }
+        if c == (if is_list { ']' } else { '}' }) {
+            r.at += 1
+            open.truncate(open.len() - 1)
+            empty = false
+            continue
+        }
+        if !empty {
+            if c != ',' { fail r.ahead(if is_list { "expected `,` or `]`" } else { "expected `,` or `}`" }) }
+            r.at += 1
+        }
+        if is_list { return true }
+        let .Some(quote) = r.skip_space() else { fail r.ahead(EOF_IN_OBJECT) }
+        if quote != '"' { fail r.ahead("key must be a string") }
+        r.at += 1
+        r.skip_string()?
+        r.colon()?
+        return true
+    }
+    false
+}
+
+priv fn JsonReader.skip_scalar(mut r: JsonReader, c: u8) fails { JsonError } {
+    if is_json_digit(c) { return r.skip_number()? }
+    if !(c is 'n' | 't' | 'f' | '-' | '"') { fail r.ahead(NO_VALUE) }
+    r.at += 1
+    match c {
+        'n' => r.word(b"ull")?
+        't' => r.word(b"rue")?
+        'f' => r.word(b"alse")?
+        '-' => r.skip_number()?
+        _ => r.skip_string()?
+    }
+}
+
+priv fn JsonReader.skip_number(mut r: JsonReader) fails { JsonError } {
+    let first = r.next() ?? 0
+    if !is_json_digit(first) { fail r.behind(BAD_NUMBER) }
+    if first == '0' && is_json_digit(r.peek_byte()) { fail r.ahead(BAD_NUMBER) }
+    let _ = r.skip_digits()
+    if r.peek_byte() == '.' {
+        r.at += 1
+        if r.skip_digits() == 0 { fail r.ahead(BAD_NUMBER) }
+    }
+    if !(r.peek_byte() is 'e' | 'E') { return }
+    r.at += 1
+    if r.peek_byte() is '+' | '-' { r.at += 1 }
+    if !is_json_digit(r.next() ?? 0) { fail r.behind(BAD_NUMBER) }
+    let _ = r.skip_digits()
+}
+
+priv fn JsonReader.skip_string(mut r: JsonReader) fails { JsonError } {
+    loop {
+        r.skip_plain()
+        let .Some(c) = r.peek() else { fail r.behind(EOF_IN_STRING) }
+        if c < 0x20 { fail r.behind(CONTROL_IN_STRING) }
+        r.at += 1
+        if c == '"' { return }
+        let .Some(kind) = r.next() else { fail r.behind(EOF_IN_STRING) }
+        if kind == 'u' {
+            let _ = r.hex4()?
+        } else if !std.json.is_simple_escape(kind) {
+            fail r.behind("invalid escape")
+        }
+    }
+}

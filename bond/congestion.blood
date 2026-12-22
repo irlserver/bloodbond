@@ -1,0 +1,220 @@
+/// The congestion window of one link.
+///
+/// Both modes shrink the window by a tenth of a packet per loss report and grow it on ACKs as the
+/// original C sender does. Enhanced mode also grows it over time while no loss is reported, and
+/// faster after a severe collapse.
+namespace bond
+
+/// Loss reports closer together than this belong to one burst.
+priv const NAK_BURST_WINDOW_MS: u64 = 1_000
+priv const NAK_BURST_LOG_THRESHOLD: i32 = 5
+/// At or below this window every loss is logged.
+priv const NAK_LOG_WINDOW: i32 = 3_000
+priv const FAST_RECOVERY_ENTER_WINDOW: i32 = 2_000
+priv const FAST_RECOVERY_LEAVE_WINDOW: i32 = 12_000
+/// The window a link starts with, and the largest it may have.
+priv const WINDOW_START: i32 = wire.WINDOW_DEF * wire.WINDOW_MULT
+priv const WINDOW_LIMIT: i32 = wire.WINDOW_MAX * wire.WINDOW_MULT
+/// Rise of the round trip, in milliseconds per sample, above which recovery runs at half speed.
+/// Growing into a queue that is already building would only cause more loss.
+priv const RECOVERY_VELOCITY_GATE: f64 = 2.0
+
+priv const CONGESTION_LOG: str = "srtla_core::connection::congestion"
+priv const CONGESTION_CLASSIC_LOG: str = "srtla_core::connection::congestion::classic"
+priv const CONGESTION_ENHANCED_LOG: str = "srtla_core::connection::congestion::enhanced"
+
+@derive(Copy, Show)
+pub struct Congestion {
+    pub nak_count: i32 = 0
+    /// When the last loss was reported. 0 is never.
+    pub last_nak_time_ms: u64 = 0
+    pub last_window_increase_ms: u64 = 0
+    pub consecutive_acks_without_nak: i32 = 0
+    pub fast_recovery_mode: bool = false
+    pub fast_recovery_start_ms: u64 = 0
+    /// Losses in the current burst, or 0 when the last one stood alone.
+    pub nak_burst_count: i32 = 0
+    pub nak_burst_start_time_ms: u64 = 0
+}
+
+/// Charges the loss of `seq`, reported at `now_ms`, to the link.
+pub fn Congestion.handle_nak(
+    mut c: Congestion,
+    mut window: i32,
+    seq: i32,
+    label: str,
+    now_ms: u64,
+) needs { std.Log } {
+    c.nak_count = c.nak_count.saturating_add(1)
+    c.track_burst(label, now_ms)
+    c.last_nak_time_ms = now_ms
+    c.consecutive_acks_without_nak = 0
+
+    let before = window
+    window = std.num.max(window.saturating_sub(wire.WINDOW_DECR), wire.WINDOW_MIN * wire.WINDOW_MULT)
+    if window <= NAK_LOG_WINDOW {
+        let burst = if c.nak_burst_count > 1 { " [BURST: ${c.nak_burst_count} NAKs]" } else { "" }
+        std.Log.log(
+            .Warn,
+            CONGESTION_LOG,
+            "$label: NAK reduced window $before → $window (seq=$seq, total_naks=${c.nak_count}$burst)",
+        )
+    }
+    if window <= FAST_RECOVERY_ENTER_WINDOW && !c.fast_recovery_mode {
+        c.fast_recovery_mode = true
+        c.fast_recovery_start_ms = now_ms
+        std.Log.log(.Warn, CONGESTION_LOG, "$label: Enabling FAST RECOVERY MODE - window $window")
+    }
+}
+
+priv fn Congestion.track_burst(mut c: Congestion, label: str, now_ms: u64) needs { std.Log } {
+    if c.last_nak_time_ms > 0 && now_ms.saturating_sub(c.last_nak_time_ms) < NAK_BURST_WINDOW_MS {
+        if c.nak_burst_count == 0 {
+            c.nak_burst_count = 2
+            c.nak_burst_start_time_ms = c.last_nak_time_ms
+        } else {
+            c.nak_burst_count = c.nak_burst_count.saturating_add(1)
+        }
+        return
+    }
+    if c.nak_burst_count >= NAK_BURST_LOG_THRESHOLD {
+        let duration_ms = now_ms.saturating_sub(c.nak_burst_start_time_ms)
+        std.Log.log(.Warn, CONGESTION_LOG, "$label: NAK burst ended - ${c.nak_burst_count} NAKs in ${duration_ms}ms")
+    }
+    c.nak_burst_count = 0
+    c.nak_burst_start_time_ms = 0
+}
+
+/// Whether the link has more in flight than its window covers, which is when an ACK grows it.
+priv fn window_is_filled(window: i32, in_flight: i32) -> bool {
+    in_flight.saturating_mul(wire.WINDOW_MULT) > window
+}
+
+/// The window after one ACK. The step is one short of `WINDOW_INCR`, as in the C sender.
+priv fn window_after_ack(window: i32) -> i32 {
+    std.num.min(window.saturating_add(wire.WINDOW_INCR - 1), WINDOW_LIMIT)
+}
+
+/// Grows `window` for an ACK this link earned, in classic mode.
+pub fn grow_window_classic(mut window: i32, in_flight: i32, seq: i32, label: str) needs { std.Log } {
+    if !window_is_filled(window, in_flight) { return }
+    let before = window
+    window = window_after_ack(window)
+    if std.Log.enabled(.Debug, CONGESTION_CLASSIC_LOG) {
+        std.Log.log(
+            .Debug,
+            CONGESTION_CLASSIC_LOG,
+            "$label: SRTLA ACK specific increased window $before → $window (seq=$seq, in_flight=$in_flight) [CLASSIC]",
+        )
+    }
+}
+
+/// Grows `window` for an ACK this link earned, in enhanced mode, and ends fast recovery once the
+/// window is large enough.
+pub fn Congestion.grow_window(
+    mut c: Congestion,
+    mut window: i32,
+    in_flight: i32,
+    label: str,
+    now_ms: u64,
+) needs { std.Log } {
+    if window_is_filled(window, in_flight) {
+        let before = window
+        window = window_after_ack(window)
+        if before != window && before <= 10_000 && std.Log.enabled(.Debug, CONGESTION_ENHANCED_LOG) {
+            std.Log.log(
+                .Debug,
+                CONGESTION_ENHANCED_LOG,
+                "$label: ACK increased window $before → $window (in_flight=$in_flight, fast_mode=${c.fast_recovery_mode}) [ENHANCED]",
+            )
+        }
+    }
+    if !c.fast_recovery_mode || window < FAST_RECOVERY_LEAVE_WINDOW { return }
+    c.fast_recovery_mode = false
+    if std.Log.enabled(.Debug, CONGESTION_ENHANCED_LOG) {
+        let duration_ms = now_ms.saturating_sub(c.fast_recovery_start_ms)
+        std.Log.log(
+            .Debug,
+            CONGESTION_ENHANCED_LOG,
+            "$label: Disabling FAST RECOVERY MODE after enhanced ACK recovery (window=$window, duration=${duration_ms}ms)",
+        )
+    }
+}
+
+/// How much the window recovers in one step: a quarter of `WINDOW_INCR` soon after a loss, rising to
+/// twice as much after 10 s without one. Fast recovery doubles it.
+priv fn recovery_step(since_nak_ms: u64, fast: bool) -> i32 {
+    let base = if fast { wire.WINDOW_INCR * 2 } else { wire.WINDOW_INCR }
+    if since_nak_ms > 10_000 { return base * 2 }
+    if since_nak_ms > 7_000 { return base }
+    if since_nak_ms > 5_000 { base / 2 } else { base / 4 }
+}
+
+/// Grows `window` for time spent without loss, in enhanced mode. `velocity` is the trend of the round
+/// trip in milliseconds per sample.
+///
+/// A link that has never reported a loss counts as one that has been clean for a long time. It would
+/// otherwise stay at a small window when it carries too little traffic to grow on ACKs.
+pub fn Congestion.perform_window_recovery(
+    mut c: Congestion
+    mut window: i32
+    connected: bool
+    velocity: f64
+    label: str
+    now_ms: u64
+) needs { std.Log } {
+    if !connected || window >= WINDOW_LIMIT { return }
+    let since_nak_ms = c.time_since_last_nak_ms(now_ms) ?? std.u64.MAX
+    if since_nak_ms >= NAK_BURST_WINDOW_MS && c.nak_burst_count > 0 {
+        c.nak_burst_count = 0
+        c.nak_burst_start_time_ms = 0
+    }
+    let quiet_ms: u64 = if c.fast_recovery_mode { 500 } else { 2_000 }
+    let step_ms: u64 = if c.fast_recovery_mode { 300 } else { 1_000 }
+    if since_nak_ms <= quiet_ms || now_ms.saturating_sub(c.last_window_increase_ms) <= step_ms { return }
+
+    let logs = std.Log.enabled(.Debug, CONGESTION_ENHANCED_LOG)
+    let step = recovery_step(since_nak_ms, c.fast_recovery_mode)
+    if velocity > RECOVERY_VELOCITY_GATE {
+        step = step / 2
+        if logs {
+            let rise = std.text.fmt_f64_fixed_ties_even(velocity, 2)
+            std.Log.log(
+                .Debug,
+                CONGESTION_ENHANCED_LOG,
+                "$label: RTT velocity $rise ms/sample > threshold, halving recovery rate",
+            )
+        }
+    }
+    let before = window
+    window = std.num.min(window.saturating_add(step), WINDOW_LIMIT)
+    c.last_window_increase_ms = now_ms
+    if logs && window > before {
+        let last_nak = if c.last_nak_time_ms == 0 {
+            "never"
+        } else {
+            "${std.text.fmt_f64_fixed_ties_even(since_nak_ms.to_f64() / 1000.0, 1)}s"
+        }
+        let trend = std.text.fmt_f64_fixed_ties_even(velocity, 2)
+        std.Log.log(
+            .Debug,
+            CONGESTION_ENHANCED_LOG,
+            "$label: Time-based window recovery $before → $window (last NAK: $last_nak, fast_mode=${c.fast_recovery_mode}, vel=${trend}ms/sample)",
+        )
+    }
+    if c.fast_recovery_mode && window >= FAST_RECOVERY_LEAVE_WINDOW {
+        c.fast_recovery_mode = false
+        if logs {
+            std.Log.log(
+                .Debug,
+                CONGESTION_ENHANCED_LOG,
+                "$label: Disabling FAST RECOVERY MODE after time-based recovery (window=$window)",
+            )
+        }
+    }
+}
+
+/// Milliseconds since the last loss report, or `.None` if there has been none.
+pub fn Congestion.time_since_last_nak_ms(c: Congestion, now_ms: u64) -> Option<u64> {
+    if c.last_nak_time_ms == 0 { .None } else { .Some(now_ms.saturating_sub(c.last_nak_time_ms)) }
+}

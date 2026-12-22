@@ -1,0 +1,51 @@
+/// Finds the word someone probably meant.
+namespace srtla_send
+
+/// Words less alike than this are not worth suggesting.
+priv const SUGGEST_ABOVE: f64 = 0.7
+
+/// The name most like `word`, if any is close enough to suggest.
+pub fn closest_name(word: str, names: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let best_score = SUGGEST_ABOVE
+    for name in names {
+        let score = jaro(word, name)
+        if score > SUGGEST_ABOVE && score >= best_score {
+            best = .Some(name.clone())
+            best_score = score
+        }
+    }
+    best
+}
+
+/// How alike two words are by the Jaro measure: 0 is nothing in common and 1 is equal.
+priv fn jaro(a: str, b: str) -> f64 {
+    let left = [c for c in a.chars()]
+    let right = [c for c in b.chars()]
+    if left.is_empty() && right.is_empty() { return 1.0 }
+    if left.is_empty() || right.is_empty() { return 0.0 }
+
+    // A character matches an equal one that is not further away than this.
+    let reach = (std.num.max(left.len(), right.len()) / 2).saturating_sub(1)
+    let taken = [false for _ in right]
+    let matched: Vec<std.text.Char> = []
+    for i in 0..left.len() {
+        for j in i.saturating_sub(reach)..std.num.min(right.len(), i + reach + 1) {
+            if !taken[j] && left[i] == right[j] {
+                taken[j] = true
+                matched.push(left[i])
+                break
+            }
+        }
+    }
+    if matched.is_empty() { return 0.0 }
+
+    let counterpart = [right[j] for j in 0..right.len() if taken[j]]
+    let misplaced: u64 = 0
+    for i in 0..matched.len() {
+        if matched[i] != counterpart[i] { misplaced += 1 }
+    }
+    let m = matched.len().to_f64()
+    let in_order = (matched.len() - misplaced / 2).to_f64()
+    (m / left.len().to_f64() + m / right.len().to_f64() + in_order / m) / 3.0
+}

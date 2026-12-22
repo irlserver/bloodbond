@@ -1,0 +1,142 @@
+namespace bond
+
+const UNSCORED: Settings = Settings { quality_enabled: false }
+
+/// Links with these many packets in flight.
+fn links_carrying(in_flight: [i32]) -> Vec<Link> {
+    let links = test_links(in_flight.len(), 1_000_000)
+    for i in 0..in_flight.len() { links[i].in_flight_packets = in_flight[i] }
+    links
+}
+
+fn pick_link(mut links: [Link], last: Option<u64>, s: Settings) -> Option<u64> needs { std.Log } {
+    select_connection_idx(mut links, last, 1_000_000, s)
+}
+
+/// The pick among links with these many packets in flight.
+fn pick_carrying(in_flight: [i32], last: Option<u64>, s: Settings) -> Option<u64> needs { std.Log } {
+    let links = links_carrying(in_flight)
+    pick_link(mut links, last, s)
+}
+
+test "both modes move to a clearly better link on the very next packet" {
+    provide { std.Log.Null } {
+        for s in [Settings { mode: .Classic, quality_enabled: false }, Settings {}] {
+            assert pick_carrying([5, 0, 10], .Some(0), s) == .Some(1)
+            assert pick_carrying([5, 0, 10], .None, s) == .Some(1)
+        }
+    }
+}
+
+test "enhanced mode stays with a link that is nearly as good and classic does not" {
+    provide { std.Log.Null } {
+        assert pick_carrying([20, 19, 40], .Some(0), Settings {}) == .Some(0)
+        assert pick_carrying([20, 19, 40], .Some(0), Settings { mode: .Classic }) == .Some(1)
+    }
+}
+
+test "there is no link to pick when there are none or all are down" {
+    provide { std.Log.Null } {
+        for s in [UNSCORED, Settings { mode: .Classic }] {
+            let none: Vec<Link> = []
+            assert pick_link(mut none, .None, s) is .None
+            let links = test_links(3, 1_000_000)
+            for l in mut links { l.connected = false }
+            assert pick_link(mut links, .None, s) is .None
+        }
+    }
+}
+
+test "a link that timed out is left at once" {
+    provide { std.Log.Null } {
+        let links = links_carrying([5, 0, 10])
+        links[0].last_received = .Some(994_000)
+        assert pick_link(mut links, .Some(0), Settings {}) == .Some(1)
+    }
+}
+
+test "a weak or lossy link is skipped while a healthy one exists" {
+    provide { std.Log.Null } {
+        let weak = links_carrying([5, 0, 10])
+        weak[1].weak = true
+        assert pick_link(mut weak, .None, Settings {}) == .Some(0)
+        let lossy = links_carrying([5, 0, 10])
+        lossy[1].loss_degraded = true
+        assert pick_link(mut lossy, .None, UNSCORED) == .Some(0)
+        let all = links_carrying([5, 0, 10])
+        for l in mut all { l.weak = true }
+        assert pick_link(mut all, .None, UNSCORED) == .Some(1)
+    }
+}
+
+test "backing off for congestion alone does not cost a link its place" {
+    provide { std.Log.Null } {
+        let links = links_carrying([5, 0, 10])
+        links[1].cc_backing_off = true
+        assert pick_link(mut links, .None, UNSCORED) == .Some(1)
+    }
+}
+
+test "a weak link gets packets again once the healthy one is loaded enough" {
+    provide { std.Log.Null } {
+        let links = links_carrying([0, 0])
+        links[1].weak = true
+        assert pick_link(mut links, .Some(0), Settings {}) == .Some(0)
+        links[0].in_flight_packets = 10_000
+        assert pick_link(mut links, .Some(0), Settings {}) == .Some(1)
+    }
+}
+
+test "a link over its in-flight cap is skipped unless every link is" {
+    provide { std.Log.Null } {
+        let one = links_carrying([12, 6, 20])
+        one[1].cc_target_bps = 200_000
+        assert pick_link(mut one, .None, UNSCORED) == .Some(0)
+        let all = links_carrying([10, 6, 10])
+        for l in mut all { l.cc_target_bps = 200_000 }
+        assert pick_link(mut all, .None, UNSCORED) == .Some(1)
+    }
+}
+
+test "the link with the cleanest loss history wins" {
+    provide { std.Log.Null } {
+        let links = test_links(3, 1_000_000)
+        links[0].congestion.nak_count = 5
+        links[0].congestion.last_nak_time_ms = 999_000
+        links[2].congestion.nak_count = 3
+        links[2].congestion.last_nak_time_ms = 992_000
+        assert pick_link(mut links, .None, Settings {}) == .Some(1)
+
+        let burst = test_links(3, 1_000_000)
+        for i in 0..2u64 {
+            burst[i].congestion.nak_count = 5
+            burst[i].congestion.last_nak_time_ms = 998_000
+        }
+        burst[0].congestion.nak_burst_count = 3
+        assert pick_link(mut burst, .None, Settings {}) == .Some(2)
+    }
+}
+
+test "links that are still warming up carry the stream when there is nothing else" {
+    provide { std.Log.Null } {
+        let links = links_carrying([5, 0])
+        for l in mut links { l.phase = .Warming { rtt_probes: 0, entered_ms: 1_000_000 } }
+        assert pick_link(mut links, .None, UNSCORED) == .Some(1)
+    }
+}
+
+test "a warming link cedes a close call to a live one" {
+    provide { std.Log.Null } {
+        let links = links_carrying([4, 5])
+        links[0].phase = .Warming { rtt_probes: 1, entered_ms: 1_000_000 }
+        assert pick_link(mut links, .None, UNSCORED) == .Some(1)
+    }
+}
+
+test "a link that has not registered never gets a packet" {
+    provide { std.Log.Null } {
+        let links = links_carrying([0, 10])
+        links[0].phase = .Registering
+        assert pick_link(mut links, .None, UNSCORED) == .Some(1)
+    }
+}

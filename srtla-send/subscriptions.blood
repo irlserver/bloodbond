@@ -1,0 +1,85 @@
+/// Who has asked to be told about what.
+///
+/// Polling once a second misses changes that last less than that. A client on the control socket can
+/// follow a topic instead, and gets a JSON-RPC notification for every event.
+namespace srtla_send
+
+/// Most subscriptions at once, over all clients. Publishing happens on the thread that forwards every
+/// packet and costs work per subscription, so this bounds what a local client can add to it.
+pub const MAX_SUBSCRIPTIONS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum Topic {
+    /// The statistics of every link, once a second.
+    Stats
+    /// A critical window the encoder has opened.
+    PriorityWindow
+}
+
+pub fn Topic.name(t: Topic) -> str {
+    match t { .Stats => "stats", .PriorityWindow => "priority.window" }
+}
+
+pub fn Topic.from_name(name: str) -> Option<Topic> {
+    if name == "stats" { .Some(.Stats) } else if name == "priority.window" { .Some(.PriorityWindow) } else { .None }
+}
+
+@derive(Copy)
+priv struct Subscription { number: u64, topic: Topic, client: u64 }
+
+pub struct Subscriptions {
+    priv next_number: u64 = 0
+    priv entries: Vec<Subscription>
+}
+
+pub fn Subscriptions.new() -> Subscriptions { Subscriptions { entries: [] } }
+
+/// How many there are, over all topics and clients.
+pub fn Subscriptions.count(s: Subscriptions) -> u64 { s.entries.len() }
+
+pub fn Subscriptions.has_topic(s: Subscriptions, topic: Topic) -> bool {
+    s.entries.any { e => e.topic == topic }
+}
+
+/// Subscribes `client` to `topic` and returns the id to unsubscribe with. A client that already
+/// follows the topic gets the id it has. `.None` when `MAX_SUBSCRIPTIONS` are taken.
+pub fn Subscriptions.subscribe(mut s: Subscriptions, client: u64, topic: Topic) -> Option<str> {
+    for e in s.entries {
+        if e.client == client && e.topic == topic { return .Some(subscription_id(e.number)) }
+    }
+    if s.entries.len() >= MAX_SUBSCRIPTIONS { return .None }
+    let number = s.next_number
+    s.next_number += 1
+    s.entries.push(Subscription { number, topic, client })
+    .Some(subscription_id(number))
+}
+
+/// Ends the subscription `id`, and returns whether `client` had it. Ids are easy to guess, so nobody
+/// can end the subscription of another client.
+pub fn Subscriptions.unsubscribe(mut s: Subscriptions, client: u64, id: str) -> bool {
+    let .Some(at) = s.entries.find_index() { e => e.client == client && subscription_id(e.number) == id } else { return false }
+    s.entries.try_remove(at) is .Some
+}
+
+/// Ends every subscription of a client that has gone.
+pub fn Subscriptions.drop_client(mut s: Subscriptions, client: u64) {
+    s.entries.retain() { e => e.client != client }
+}
+
+/// One line for each subscription to `topic`, with the client it goes to.
+pub fn Subscriptions.events(s: Subscriptions, topic: Topic, data: str) -> Vec<SubscriptionEvent> {
+    [
+        SubscriptionEvent { client: e.client, id: subscription_id(e.number), line: event_line(topic, e.number, data) }
+        for e in s.entries if e.topic == topic
+    ]
+}
+
+pub struct SubscriptionEvent { pub client: u64, pub id: str, pub line: str }
+
+priv fn subscription_id(number: u64) -> str { "sub-$number" }
+
+priv fn event_line(topic: Topic, number: u64, data: str) -> str {
+    let method = json_str("${topic.name()}.update")
+    let id = json_str(subscription_id(number))
+    "{\"jsonrpc\":\"2.0\",\"method\":$method,\"params\":{\"subscription_id\":$id,\"data\":$data}}"
+}

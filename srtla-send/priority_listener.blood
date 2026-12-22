@@ -1,0 +1,112 @@
+/// The UDP socket on which an encoder says that packets it is about to send must arrive.
+///
+/// See `docs/KEYFRAME_PRIORITY.md`.
+namespace srtla_send
+
+priv const PRIORITY_LOG: str = "srtla_send::priority_listener"
+/// Room for any datagram, so one that is too long is still counted and not just refused.
+priv const PRIORITY_READ_BYTES: u64 = 65_536
+/// Most datagrams taken per wakeup.
+priv const PRIORITY_BATCH: u64 = 64
+
+/// A critical window the encoder has opened.
+@derive(Copy, Eq, Show)
+pub struct WindowOpened { pub at_ms: u64, pub window_ms: u64 }
+
+/// What subscribers to `priority.window` are sent.
+pub fn WindowOpened.to_json(w: WindowOpened) -> str {
+    json_object([
+        JsonField { key: "at_ms", json: "${w.at_ms}" }
+        JsonField { key: "deadline_ms", json: "${w.at_ms.saturating_add(w.window_ms)}" }
+        JsonField { key: "window_ms", json: "${w.window_ms}" }
+    ])
+}
+
+pub linear struct PriorityListener { priv socket: Option<std.os.Fd>, priv datagram: std.bytes.Bytes }
+
+/// Listens at `addr`. Without an address, or when it cannot be used, no hint ever arrives. A failure
+/// is logged, and the sender runs on.
+pub fn PriorityListener.open(addr: Option<std.sys.SocketAddr>, mut poller: std.sys.Poller) -> PriorityListener
+    needs { std.sys.Net, std.sys.Poll, std.Log }
+{
+    PriorityListener {
+        socket: match addr { .Some(at) => open_priority_socket(at, mut poller), .None => .None }
+        datagram: std.bytes.Bytes.new()
+    }
+}
+
+priv fn open_priority_socket(addr: std.sys.SocketAddr, mut poller: std.sys.Poller) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Poll, std.Log }
+{
+    try {
+        let socket = watch_readable(mut poller, std.sys.bind_udp(addr)?, .Priority)?
+        std.Log.log(.Info, PRIORITY_LOG, "priority sidecar listening", [.Str("local", bound_text(socket, addr))])
+        .Some(move socket)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.log(.Warn, PRIORITY_LOG, "failed to bind priority sidecar", [
+                .Str("bind_addr", addr.text())
+                .Str("error", io_error_text(std.sys.IoError { kind, path }))
+            ])
+            .None
+        }
+    }
+}
+
+/// `addr` as it was bound, with the port the system picked if it was left open.
+pub fn bound_text(fd: std.os.Fd, addr: std.sys.SocketAddr) -> str needs { std.sys.Net } {
+    let port = std.sys.Net.local_port(fd) ?? return "None"
+    "Some(${addr.with_port(port).text()})"
+}
+
+/// The length asked for by a request to open a window, or `.None` if it is not one.
+pub fn read_priority_request(datagram: [u8]) -> Option<u64> {
+    if datagram.len() != bond.DATAGRAM_LEN || datagram[0] != bond.PROTO_MAGIC { return .None }
+    .Some(std.bytes.load_u32_be(datagram, 1).to_u64())
+}
+
+/// Takes in what has arrived, and returns the windows that opened.
+pub fn PriorityListener.ready(mut l: PriorityListener, mut window: bond.CriticalWindow, now_ms: u64) -> Vec<WindowOpened>
+    needs { std.sys.Net, std.Log }
+{
+    let opened: Vec<WindowOpened> = []
+    let .Some(socket) = l.socket else { return opened }
+    for _ in 0..PRIORITY_BATCH {
+        l.datagram.clear()
+        let from = try { std.sys.Net.recv_from(socket, mut l.datagram, PRIORITY_READ_BYTES)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break
+            std.sys.IoError { kind, path } => {
+                let error = io_error_text(std.sys.IoError { kind, path })
+                std.Log.log(.Warn, PRIORITY_LOG, "priority sidecar recv error", [.Str("error", error)])
+                break
+            }
+        }
+        let .Some(asked_ms) = read_priority_request(l.datagram) else {
+            window.record_malformed()
+            if std.Log.enabled(.Trace, PRIORITY_LOG) {
+                std.Log.log(.Trace, PRIORITY_LOG, "dropped malformed priority datagram", [
+                    .Str("src", from.addr.text()), .Uint("n", from.len)
+                ])
+            }
+            continue
+        }
+        // An encoder with the wrong byte order asks for too much every time, so only the first is
+        // worth a warning.
+        if window.open_window(now_ms, asked_ms) && window.clamped_windows == 1 {
+            std.Log.log(.Warn, PRIORITY_LOG, "priority window clamped (further clamps are only counted)", [
+                .Str("src", from.addr.text())
+                .Uint("requested_ms", asked_ms)
+                .Uint("max_ms", bond.MAX_WINDOW_MS)
+            ])
+        }
+        let window_ms = std.num.min(asked_ms, bond.MAX_WINDOW_MS)
+        std.Log.log(.Trace, PRIORITY_LOG, "critical window extended", [.Uint("window_ms", window_ms)])
+        opened.push(WindowOpened { at_ms: now_ms, window_ms })
+    }
+    opened
+}
+
+pub fn PriorityListener.close(move l: PriorityListener, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let PriorityListener { socket, .. } = move l
+    match move socket { .Some(fd) => close_watched(mut poller, move fd), .None => {} }
+}

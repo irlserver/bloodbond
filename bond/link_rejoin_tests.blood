@@ -1,0 +1,82 @@
+namespace bond
+
+test "there is no ramp before the first rejoin or after the ramp" {
+    assert rejoin_ramp_multiplier(0, 1_000, 500) == 1.0 && rejoin_ramp_multiplier(100, 0, 500) == 1.0
+    assert rejoin_ramp_multiplier(100, 1_000, 1_100) == 1.0 && rejoin_ramp_multiplier(100, 1_000, 9_999) == 1.0
+}
+
+test "the ramp rises in a straight line from its floor" {
+    assert rejoin_ramp_multiplier(100, 1_000, 100) == STALL_REJOIN_RAMP_FLOOR
+    assert rejoin_ramp_multiplier(1_000, 500, 900) == STALL_REJOIN_RAMP_FLOOR
+    for quarter in 1..4u64 {
+        let want = STALL_REJOIN_RAMP_FLOOR + 0.95 * 0.25 * quarter.to_f64()
+        assert (rejoin_ramp_multiplier(100, 1_000, 100 + quarter * 250) - want).abs() < 1e-9
+    }
+    assert rejoin_ramp_multiplier(1_000, 100_000, 1_001) >= STALL_REJOIN_RAMP_FLOOR
+}
+
+test "the wait doubles while rejoins fail and starts over when one holds" {
+    assert stall_rejoin_backoff_next(0, 0, 0, 3_000) == 1 && stall_rejoin_backoff_next(8, 0, 0, 3_000) == 1
+    assert stall_rejoin_backoff_next(0, 5, 2_999, 3_000) == 2 && stall_rejoin_backoff_next(1, 5, 2_999, 3_000) == 2
+    assert stall_rejoin_backoff_next(2, 5, 0, 3_000) == 4 && stall_rejoin_backoff_next(16, 5, 0, 3_000) == 16
+    assert stall_rejoin_backoff_next(16, 5, 3_000, 3_000) == 1
+}
+
+test "proof is timely when half the round trip fits the buffer" {
+    assert delivery_proof_is_timely(2_000.0, 1_000) && !delivery_proof_is_timely(2_002.0, 1_000)
+    assert delivery_proof_is_timely(9_000.0, 0) && delivery_proof_is_timely(0.0, 1)
+}
+
+test "a running ramp is not restarted" {
+    let l = test_link(1_000)
+    l.arm_rejoin_ramp(1_000, 2_000, true)
+    l.arm_rejoin_ramp(2_000, 9_000, false)
+    assert l.stall_rejoin_ramp_start_ms == 1_000 && l.stall_rejoin_ramp_ms == 2_000 && l.stall_rejoin_ramp_from_stall_gate
+    l.arm_rejoin_ramp(3_000, 9_000, false)
+    assert l.stall_rejoin_ramp_start_ms == 3_000 && !l.stall_rejoin_ramp_from_stall_gate
+}
+
+test "a link that is let back in on quality returns on a ramp" {
+    let l = test_link(1_000)
+    l.set_quality_excluded(true, 1_000, 2_000)
+    assert !l.is_rejoin_ramping(1_000) && !l.is_eligible_for_priority_override(1_000)
+    l.set_quality_excluded(false, 1_100, 2_000)
+    assert l.is_rejoin_ramping(1_100) && l.is_eligible_for_priority_override(1_100)
+}
+
+test "the sole carrier keeps its role and only handovers count" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000)
+        l.set_sole_carrier(true, false, false, 1_000, 2_000)
+        assert l.sole_carrier && l.sole_carrier_since_ms == 1_000 && l.sole_carrier_elections == 0
+        l.set_sole_carrier(true, true, false, 1_500, 2_000)
+        assert l.sole_carrier_since_ms == 1_000 && l.sole_carrier_elections == 0
+        l.set_sole_carrier(false, true, true, 2_000, 2_000)
+        assert !l.sole_carrier && l.sole_carrier_since_ms == 0 && l.sole_carrier_excluded
+        l.set_sole_carrier(true, true, false, 3_000, 2_000)
+        assert l.sole_carrier && l.sole_carrier_since_ms == 3_000 && l.sole_carrier_elections == 1
+        assert !l.sole_carrier_excluded && l.is_rejoin_ramping(3_000)
+    }
+}
+
+test "ending an election ramps the losers back in" {
+    let l = test_link(1_000)
+    l.sole_carrier_excluded = true
+    l.release_sole_carrier(1_000, 2_000)
+    assert !l.sole_carrier_excluded && l.is_rejoin_ramping(1_000)
+    l.sole_carrier = true
+    l.sole_carrier_since_ms = 5
+    l.quality_excluded = true
+    l.clear_quality_gate_state()
+    assert !l.sole_carrier && l.sole_carrier_since_ms == 0 && !l.quality_excluded && l.is_rejoin_ramping(1_001)
+}
+
+test "a link is late when it loses packets or is weak because of delay" {
+    let l = test_link(1_000)
+    l.apply_tick_signals(TickSignals { weak: true, cc_target_bps: 5 })
+    assert !l.is_late_for_exclusion() && l.cc_target_bps == 5
+    l.apply_tick_signals(TickSignals { weak: true, weak_for_delay: true })
+    assert l.is_late_for_exclusion() && l.cc_target_bps == 0
+    l.apply_tick_signals(TickSignals { loss_degraded: true })
+    assert l.is_late_for_exclusion()
+}

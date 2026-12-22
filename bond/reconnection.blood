@@ -1,0 +1,114 @@
+/// When to rebuild the socket of a link that went silent.
+///
+/// An established link first gets a few attempts at the housekeeping rate. The usual fault is a blip
+/// of under a second, and SRT drops the session after 5 s of silence, so the link has to be back
+/// before that. Every attempt rebuilds the socket and loses any answer still in flight, so a link
+/// that stays down then gets 5 s per attempt, enough for a modem with a round trip of seconds. There
+/// is no longer wait than that: a link that returns after minutes must not wait minutes more.
+namespace bond
+
+/// How long a link that has never registered may stay silent without counting as timed out.
+pub const STARTUP_GRACE_MS: u64 = 5_000
+
+priv const FAST_RETRY_ATTEMPTS: u32 = 4
+priv const FAST_RETRY_DELAY_MS: u64 = 1_000
+priv const SLOW_RETRY_DELAY_MS: u64 = 5_000
+/// Between slow rebuilds the registration is sent again on the socket there is, so a link that comes
+/// back is noticed within a second and a late answer still finds its socket.
+priv const REGISTRATION_PROBE_DELAY_MS: u64 = 1_000
+/// Half a housekeeping tick. Attempts are stamped when their tick runs, so without slack a tick that
+/// ran a few milliseconds late would push the next attempt back a whole tick.
+priv const TICK_SLACK_MS: u64 = 500
+
+priv const RECONNECT_LOG: str = "srtla_core::connection::reconnection"
+
+@derive(Copy, Show)
+pub struct Reconnection {
+    pub last_reconnect_attempt_ms: u64 = 0
+    /// Attempts since the receiver last confirmed the link. A rebuilt socket does not clear it,
+    /// because that only proves the local bind worked.
+    pub reconnect_failure_count: u32 = 0
+    /// When the link first registered. 0 is never.
+    pub connection_established_ms: u64 = 0
+    pub startup_grace_deadline_ms: u64 = 0
+    /// When a registration was last sent without rebuilding the socket.
+    pub last_probe_ms: u64 = 0
+}
+
+/// Whether `delay_ms` has passed since `since_ms`, give or take half a tick.
+priv fn tick_due(now_ms: u64, since_ms: u64, delay_ms: u64) -> bool {
+    now_ms.saturating_sub(since_ms).saturating_add(TICK_SLACK_MS) >= delay_ms
+}
+
+pub fn Reconnection.new_with_grace(now_ms: u64) -> Reconnection {
+    Reconnection { startup_grace_deadline_ms: now_ms.saturating_add(STARTUP_GRACE_MS) }
+}
+
+/// Whether the link has ever registered.
+pub fn Reconnection.is_established(r: Reconnection) -> bool { r.connection_established_ms != 0 }
+
+pub fn Reconnection.in_startup_grace(r: Reconnection, now_ms: u64) -> bool {
+    !r.is_established() && now_ms < r.startup_grace_deadline_ms
+}
+
+pub fn Reconnection.reset_startup_grace(mut r: Reconnection, now_ms: u64) {
+    r.startup_grace_deadline_ms = now_ms.saturating_add(STARTUP_GRACE_MS)
+}
+
+pub fn Reconnection.expire_startup_grace(mut r: Reconnection) { r.startup_grace_deadline_ms = 0 }
+
+/// Records that the receiver confirmed the link, which restores the fast attempts.
+pub fn Reconnection.mark_established(mut r: Reconnection, label: str, now_ms: u64) needs { std.Log } {
+    if !r.is_established() { r.connection_established_ms = now_ms }
+    r.mark_success(label)
+}
+
+pub fn Reconnection.mark_success(mut r: Reconnection, label: str) needs { std.Log } {
+    if r.reconnect_failure_count == 0 { return }
+    std.Log.log(.Info, RECONNECT_LOG, "$label: Reconnection successful, resetting retry pacing")
+    r.reconnect_failure_count = 0
+}
+
+pub fn Reconnection.on_socket_rebuilt(mut r: Reconnection, now_ms: u64) {
+    r.last_reconnect_attempt_ms = now_ms
+    r.reset_startup_grace(now_ms)
+}
+
+priv fn Reconnection.retry_delay_ms(r: Reconnection) -> u64 {
+    if r.reconnect_failure_count < FAST_RETRY_ATTEMPTS { FAST_RETRY_DELAY_MS } else { SLOW_RETRY_DELAY_MS }
+}
+
+/// Whether a timed-out link should have its socket rebuilt now. A link that has never registered
+/// waits out its grace and then tries on every tick.
+pub fn Reconnection.should_attempt_reconnect(r: Reconnection, now_ms: u64) -> bool {
+    if !r.is_established() && now_ms <= r.startup_grace_deadline_ms { return false }
+    if r.last_reconnect_attempt_ms == 0 { return true }
+    let delay_ms = if r.is_established() { r.retry_delay_ms() } else { FAST_RETRY_DELAY_MS }
+    tick_due(now_ms, r.last_reconnect_attempt_ms, delay_ms)
+}
+
+/// Whether a link that is between slow rebuilds should send its registration again now.
+pub fn Reconnection.should_probe(r: Reconnection, now_ms: u64) -> bool {
+    if !r.is_established() || r.reconnect_failure_count < FAST_RETRY_ATTEMPTS { return false }
+    let last_ms = std.num.max(r.last_reconnect_attempt_ms, r.last_probe_ms)
+    tick_due(now_ms, last_ms, REGISTRATION_PROBE_DELAY_MS)
+}
+
+pub fn Reconnection.record_probe(mut r: Reconnection, now_ms: u64) { r.last_probe_ms = now_ms }
+
+/// Records a rebuild. Attempts before the first registration are not counted, so they stay fast.
+pub fn Reconnection.record_attempt(mut r: Reconnection, label: str, now_ms: u64) needs { std.Log } {
+    r.last_reconnect_attempt_ms = now_ms
+    if !r.is_established() {
+        if std.Log.enabled(.Debug, RECONNECT_LOG) {
+            std.Log.log(.Debug, RECONNECT_LOG, "$label: Initial registration retry scheduled (next attempt in ~1s)")
+        }
+        return
+    }
+    r.reconnect_failure_count = r.reconnect_failure_count.saturating_add(1)
+    std.Log.log(
+        .Info,
+        RECONNECT_LOG,
+        "$label: Reconnect attempt #${r.reconnect_failure_count}, next attempt in ${r.retry_delay_ms() / 1000}s",
+    )
+}

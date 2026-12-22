@@ -1,0 +1,34 @@
+/// How fast one link is sending.
+namespace bond
+
+/// Shortest stretch of time a rate is measured over.
+priv const BITRATE_WINDOW_MS: u64 = 2_000
+
+@derive(Copy, Show)
+pub struct Bitrate {
+    pub bytes_sent_total: u64 = 0
+    /// The total when the current window opened.
+    pub bytes_sent_window: u64 = 0
+    pub last_rate_update_ms: u64
+    pub current_bitrate_bps: f64 = 0.0
+}
+
+/// Nothing sent yet, with the first window opening at `now_ms`.
+pub fn Bitrate.new(now_ms: u64) -> Bitrate { Bitrate { last_rate_update_ms: now_ms } }
+
+@inline
+pub fn Bitrate.update_on_send(mut b: Bitrate, bytes: u64) {
+    b.bytes_sent_total = b.bytes_sent_total.saturating_add(bytes)
+}
+
+/// Takes a new reading once the window is over. A window without a send reads 0.
+pub fn Bitrate.calculate(mut b: Bitrate, now_ms: u64) {
+    let elapsed_ms = now_ms.saturating_sub(b.last_rate_update_ms)
+    if elapsed_ms < BITRATE_WINDOW_MS { return }
+    let bits = b.bytes_sent_total.saturating_sub(b.bytes_sent_window).saturating_mul(8)
+    b.current_bitrate_bps = bits.to_f64() * 1000.0 / elapsed_ms.to_f64()
+    b.last_rate_update_ms = now_ms
+    b.bytes_sent_window = b.bytes_sent_total
+}
+
+pub fn Bitrate.mbps(b: Bitrate) -> f64 { b.current_bitrate_bps / 1_000_000.0 }

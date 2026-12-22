@@ -1,0 +1,11 @@
+/// What this build was made from. A release script may rewrite this file before it builds. Leave a
+/// value empty when it is not known: the version line then says less instead of something untrue.
+namespace srtla_send
+
+pub const BUILD_VERSION: str = "0.1.0"
+/// Branch name, empty on a detached head.
+pub const BUILD_BRANCH: str = ""
+/// Short commit hash.
+pub const BUILD_COMMIT: str = ""
+/// `-dirty` when tracked files had uncommitted changes, empty otherwise.
+pub const BUILD_DIRTY: str = ""

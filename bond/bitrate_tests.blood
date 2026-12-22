@@ -1,0 +1,21 @@
+namespace bond
+
+test "the rate is wire bits per second over at least two seconds" {
+    let b = Bitrate.new(1_000_000)
+    b.update_on_send(500_000)
+    b.calculate(1_001_999)
+    assert b.current_bitrate_bps == 0.0
+    b.update_on_send(500_000)
+    b.calculate(1_004_000)
+    assert b.current_bitrate_bps == 2_000_000.0 && b.mbps() == 2.0
+    assert b.bytes_sent_total == 1_000_000
+}
+
+test "an idle window reads zero" {
+    let b = Bitrate.new(1_000_000)
+    b.update_on_send(500_000)
+    b.calculate(1_002_500)
+    assert b.current_bitrate_bps == 1_600_000.0
+    b.calculate(1_005_000)
+    assert b.current_bitrate_bps == 0.0
+}

@@ -1,0 +1,85 @@
+/// Which link pays for a loss, and which one an ACK speaks for.
+namespace bond
+
+priv fn quiet_feedback(mut links: [Link], idx: u64, tracker: SequenceTracker, incoming: Incoming, now_ms: u64) {
+    provide { std.Log.Null } { apply_link_feedback(mut links, idx, tracker, false, incoming, now_ms) }
+}
+
+priv fn quiet_nak(mut links: [Link], tracker: SequenceTracker, seq: u32, now_ms: u64) -> Option<u64> {
+    provide { std.Log.Null } { attribute_nak(mut links, tracker, seq, false, now_ms) }
+}
+
+test "a NAK goes to the link the tracker names and to no other" {
+    let links = test_links(3, 1_000)
+    let tracker = SequenceTracker.new()
+    for i in 0..3 { links[i].register_packet(100, 1_000) }
+    tracker.insert(100, links[1].conn_id, 1_000)
+    assert quiet_nak(mut links, tracker, 100, 1_050) == .Some(1)
+    // It is settled, so a repeat must not fall on a link that also logged it.
+    assert quiet_nak(mut links, tracker, 100, 1_060) == .None
+    assert links[0].packet_log.contains(100) && links[2].packet_log.contains(100)
+}
+
+test "a sequence the tracker has forgotten goes to the first link that logged it" {
+    let links = test_links(3, 1_000)
+    links[2].register_packet(300, 1_000)
+    let tracker = SequenceTracker.new()
+    assert quiet_nak(mut links, tracker, 300, 1_050) == .Some(2)
+    assert quiet_nak(mut links, tracker, 999, 1_050) == .None
+}
+
+test "every link settles a cumulative ACK, but only the carrier is timed, and only by its own copy" {
+    for arrived_on in [0u64, 1] {
+        let links = test_links(2, 1_000)
+        let tracker = SequenceTracker.new()
+        links[0].register_packet(10, 1_000)
+        links[1].register_packet(9, 1_000)
+        tracker.insert(10, links[0].conn_id, 1_000)
+        tracker.insert(9, links[1].conn_id, 1_000)
+        // The field names the packet after the last one received.
+        let ack = if srt_ack_last_acked(11) == 10 { 11u32 } else { 10u32 }
+        quiet_feedback(mut links, arrived_on, tracker, Incoming { ack_numbers: [ack] }, 1_040)
+        assert links[0].in_flight_packets == 0 && links[1].in_flight_packets == 0
+        assert links[0].rtt.kalman_rtt.initialized == (arrived_on == 0)
+        assert !links[1].rtt.kalman_rtt.initialized
+    }
+}
+
+test "an SRTLA ACK proves delivery on the link it arrived on, whoever logged the packet" {
+    let links = test_links(2, 1_000)
+    let tracker = SequenceTracker.new()
+    links[1].register_packet(50, 1_000)
+    links[0].last_ack_or_rtt_sample_ms = 5
+    links[1].last_ack_or_rtt_sample_ms = 5
+    quiet_feedback(mut links, 0, tracker, Incoming { srtla_ack_numbers: [50, 51] }, 1_040)
+    assert links[0].srtla_ack_entries_total == 2 && links[1].srtla_ack_entries_total == 0
+    assert links[1].in_flight_packets == 0 && links[1].last_ack_or_rtt_sample_ms == 5
+}
+
+test "feedback for a link that is gone is dropped" {
+    let links = test_links(1, 1_000)
+    links[0].register_packet(1, 1_000)
+    quiet_feedback(mut links, 3, SequenceTracker.new(), Incoming { nak_numbers: [1] }, 1_040)
+    assert links[0].in_flight_packets == 1
+}
+
+test "a new SRT session is announced once and forgets the old session's ACKs" {
+    let links = test_links(2, 1_000)
+    links[1].highest_acked_seq = 77
+    let last: Option<u32> = .None
+    provide { std.Log.Null } {
+        assert note_srt_session_start(5, mut links, mut last)
+        assert links[1].highest_acked_seq == NO_ACK_YET
+        assert !note_srt_session_start(5, mut links, mut last)
+        assert note_srt_session_start(6, mut links, mut last)
+    }
+}
+
+test "before the bond is registered packets stay on one link while it is up" {
+    let links = test_links(3, 100_000)
+    assert select_pre_registration_link(links, .Some(2), 100_500) == .Some(2)
+    assert select_pre_registration_link(links, .Some(9), 100_500) == .Some(0)
+    links[2].connected = false
+    links[0].last_received = .Some(100_500 - links[0].conn_timeout_ms)
+    assert select_pre_registration_link(links, .Some(2), 100_500) == .Some(1)
+}

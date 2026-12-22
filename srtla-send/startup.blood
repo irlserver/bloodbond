@@ -1,0 +1,102 @@
+/// Turns the command line and the config file into everything the program starts with.
+namespace srtla_send
+
+priv const STARTUP_LOG: str = "srtla_send"
+
+/// The complete configuration. An option takes its value from the command line, else from the
+/// config file, else its default.
+pub struct Startup {
+    pub settings: bond.Settings
+    /// Address and port the encoder sends to.
+    pub listen_addr: std.sys.IpAddr
+    pub listen_port: u16
+    pub receiver_host: str
+    pub receiver_port: u16
+    pub ips_file: str
+    pub control_socket: Option<str>
+    pub priority_bind: Option<std.sys.SocketAddr>
+    pub metrics_bind: Option<std.sys.SocketAddr>
+    /// Whether a dead bond may follow the receiver's name to a new address.
+    pub rehome: bool
+}
+
+/// Why the program stops: what failed first, then its causes, each more specific.
+pub struct StartupFailure { pub reasons: Vec<str> }
+
+/// The failure as printed on standard error.
+pub fn StartupFailure.report(f: StartupFailure) -> str {
+    let out = "Error: ${f.reasons[0]}"
+    let causes = f.reasons.view_of()[1..]
+    if !causes.is_empty() { out.push("\n\nCaused by:") }
+    for i in 0..causes.len() {
+        // Causes are numbered only when there are several.
+        let (label, indent) = if causes.len() > 1 { ("    $i: ", "       ") } else { ("    ", "    ") }
+        out.push("\n$label${causes[i].replace("\n", "\n$indent")}")
+    }
+    out.push("\n")
+    out
+}
+
+/// Reads the config file, if one was named, and fills in what the command line left open.
+pub fn load_startup(move typed: CliOptions) -> Startup needs { std.sys.Fs, std.Log } fails { StartupFailure } {
+    let .Some(path) = typed.config_file else { return merge_startup(move typed, Tuning {}) }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            fail unreadable_config(path, io_error_text(std.sys.IoError { kind, path: at }))
+        }
+        std.Malformed { .. } => fail unreadable_config(path, "stream did not contain valid UTF-8")
+    }
+    let file = try { parse_config(text)? } catch {
+        ConfigError { text: problem } => fail StartupFailure { reasons: ["failed to parse config file $path", problem] }
+    }
+    std.Log.log(.Info, STARTUP_LOG, "loaded config from $path")
+    merge_startup(move typed, file)
+}
+
+priv fn unreadable_config(path: str, reason: str) -> StartupFailure {
+    StartupFailure { reasons: ["failed to read config file $path", reason.clone()] }
+}
+
+/// Fills in what the command line left open from the file, then from the defaults.
+pub fn merge_startup(move typed: CliOptions, file: Tuning) -> Startup {
+    let cli = typed.tuning
+    let settings = bond.Settings {}
+    settings.mode = cli.mode ?? file.mode ?? settings.mode
+    settings.quality_enabled = !(cli.no_quality ?? file.no_quality ?? false)
+    settings.stall_deselect = !(cli.no_stall_deselect ?? file.no_stall_deselect ?? false)
+    settings.stall_min_in_flight = cli.stall_min_in_flight ?? file.stall_min_in_flight
+        ?? settings.stall_min_in_flight
+    settings.stall_ack_stale_ms = cli.stall_ack_stale_ms ?? file.stall_ack_stale_ms
+        ?? settings.stall_ack_stale_ms
+    settings.set_conn_timeout(cli.conn_timeout_ms ?? file.conn_timeout_ms ?? settings.conn_timeout_ms)
+    Startup {
+        settings
+        listen_addr: cli.listen_addr ?? file.listen_addr ?? std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED)
+        listen_port: typed.listen_port
+        receiver_host: typed.receiver_host
+        receiver_port: typed.receiver_port
+        ips_file: typed.ips_file
+        control_socket: typed.control_socket
+        priority_bind: typed.priority_bind
+        metrics_bind: typed.metrics_bind
+        rehome: !typed.no_rehome
+    }
+}
+
+/// Warns when an endpoint that anyone may use is bound to an address other hosts can reach. An
+/// operator can have a reason to do that on a trusted network, so it is not refused.
+pub fn warn_if_exposed(what: str, addr: std.sys.SocketAddr) needs { std.Log } {
+    if reaches_only_this_host(addr.ip()) { return }
+    std.Log.log(
+        .Warn, STARTUP_LOG
+        "$what bound to a non-loopback address; it is unauthenticated and should normally bind 127.0.0.1 / ::1"
+        [.Str("addr", addr.text())]
+    )
+}
+
+priv fn reaches_only_this_host(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.octets()[0] == 127
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST
+    }
+}

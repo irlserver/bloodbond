@@ -1,0 +1,97 @@
+/// A bond on loopback for tests: real sockets, a receiver to look at, and a clock the test sets.
+namespace srtla_send
+
+/// When every bench starts.
+const T0: u64 = 1_000_000
+
+linear struct BondBench {
+    poller: std.sys.Poller
+    lookups: Lookups
+    receiver: EncoderListener
+    uplinks: Uplinks
+}
+
+bundle BenchIo = { NetSys, std.sys.Poll.Live, std.sys.Random.Live, NetLogKept }
+
+fn loopback_ip() -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.LOCALHOST) }
+
+/// An address nothing in these tests ever reaches.
+fn elsewhere(last: u8) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, last]), 5_000)
+}
+
+fn uplink_entries(ips: [str]) -> Vec<bond.UplinkEntry> fails { std.Malformed } {
+    let entries: Vec<bond.UplinkEntry> = []
+    for ip in ips { entries.push(bond.UplinkEntry { ip: std.sys.IpAddr.parse(ip)?, weight: 1 }) }
+    entries
+}
+
+/// `count` links on 127.0.0.1 that send to the bench's own receiver. None has registered.
+fn BondBench.open(count: u64) -> BondBench needs { UplinkIo } fails { std.sys.IoError, SocketFailure } {
+    let poller = std.sys.Poll.open()?
+    let lookups = Lookups.open(mut poller)?
+    errdefer lookups.close(mut poller)
+    let receiver = EncoderListener.open(std.sys.SocketAddr.localhost(0))?
+    errdefer receiver.close()
+    let at = std.sys.SocketAddr.localhost(receiver.port()?)
+    // An address as the host name keeps every lookup on this machine.
+    let uplinks = Uplinks.new("127.0.0.1", at.port(), [7u8; 256])
+    let entries = [bond.UplinkEntry { ip: loopback_ip(), weight: 1 } for _ in 0..count]
+    let _ = uplinks.add(mut poller, entries, [at], T0)
+    BondBench { poller, lookups, receiver, uplinks }
+}
+
+fn BondBench.close(move b: BondBench) needs { UplinkIo } {
+    let BondBench { poller, lookups, receiver, uplinks } = move b
+    uplinks.close()
+    receiver.close()
+    lookups.close(mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Registers every link, or keeps it alive if it is registered already.
+fn BondBench.keep_alive(mut b: BondBench, now_ms: u64) needs { std.Log } {
+    for i in 0..b.uplinks.links.len() {
+        if !b.uplinks.links[i].connected { b.uplinks.links[i].on_registered(now_ms) }
+        b.uplinks.links[i].note_packet_received(now_ms)
+    }
+    b.uplinks.registration.has_connected = true
+}
+
+/// Takes every link down, with its reconnects pushed out of the test's way.
+fn BondBench.kill(mut b: BondBench, now_ms: u64) {
+    for i in 0..b.uplinks.links.len() {
+        b.uplinks.recover(i)
+        b.uplinks.links[i].reconnection.last_reconnect_attempt_ms = now_ms + 10 * GLOBAL_TIMEOUT_MS
+        b.uplinks.links[i].reconnection.last_probe_ms = now_ms + 10 * GLOBAL_TIMEOUT_MS
+    }
+    b.uplinks.registration.has_connected = true
+}
+
+fn BondBench.tick(mut b: BondBench, mut gate: RehomeGate, mut outage: Option<u64>, now_ms: u64) needs { UplinkIo } {
+    b.uplinks.housekeeping(mut b.poller, mut b.lookups, mut gate, mut outage, false, now_ms)
+}
+
+/// Every packet waiting at the receiver.
+fn BondBench.arrived(b: BondBench) -> Vec<Vec<u8>> needs { UplinkIo } fails { SocketFailure } {
+    let inbox = ReceiveBatch.new()
+    let packets: Vec<Vec<u8>> = []
+    loop {
+        // Loopback delivers a moment later.
+        let waiting = std.os.poll_batch(b.receiver.fd.borrow().raw_fd(), 1)
+        let _ = std.os.Libc.poll(mut waiting, std.ffi.CNfds.from_u64(1), 50) ?? 0
+        let n = b.receiver.receive(mut inbox)?
+        if n == 0 { return packets }
+        for i in 0..n { packets.push(inbox.packet(i).to_vec()) }
+    }
+}
+
+/// An SRT data packet.
+fn data_packet(seq: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    p.push_u32_be(seq)
+    p.push_bytes([0u8; 20])
+    p
+}
+
+fn logged(lines: [str], text: str) -> bool { lines.any({ l => l.contains(text) }) }

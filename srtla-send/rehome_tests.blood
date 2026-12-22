@@ -1,0 +1,129 @@
+/// When the whole bond may move, and what a move does to it.
+namespace srtla_send
+
+test "the receiver has moved only when every address in use is gone from a real answer" {
+    assert !receiver_moved([elsewhere(1)], [elsewhere(1)])
+    assert !receiver_moved([elsewhere(1)], [elsewhere(2), elsewhere(1)])
+    assert !receiver_moved([elsewhere(1), elsewhere(2)], [elsewhere(2), elsewhere(3)])
+    assert receiver_moved([elsewhere(1), elsewhere(2)], [elsewhere(3)])
+    assert !receiver_moved([elsewhere(1)], [])
+    assert !receiver_moved([], [elsewhere(1)])
+}
+
+test "lookups are limited to one a minute, one at a time, and to none when turned off" {
+    let gate = RehomeGate.new(true)
+    assert gate.claim(11_000, 1_000)
+    assert !gate.claim(11_000, 1_000 + REHOME_MIN_INTERVAL_MS)
+    gate.asking = .None
+    assert !gate.claim(11_000, 1_000 + REHOME_MIN_INTERVAL_MS - 1)
+    assert gate.claim(11_000, 1_000 + REHOME_MIN_INTERVAL_MS)
+    let off = RehomeGate.new(false)
+    assert !off.claim(11_000, 1_000)
+}
+
+test "a living bond never asks, whatever the receiver's name says" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(true), .None)
+        for now_ms in [T0, T0 + 3 * GLOBAL_TIMEOUT_MS] {
+            b.keep_alive(now_ms)
+            b.tick(mut gate, mut outage, now_ms)
+        }
+        assert !gate.is_asking() && outage == .None && gate.last_probe_ms == .None
+    }
+}
+
+test "a dead bond asks only once the whole window has passed" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(true), .None)
+        b.kill(T0)
+        b.tick(mut gate, mut outage, T0)
+        b.tick(mut gate, mut outage, T0 + GLOBAL_TIMEOUT_MS)
+        assert outage == .Some(T0) && !gate.is_asking()
+        b.tick(mut gate, mut outage, T0 + GLOBAL_TIMEOUT_MS + 1)
+        assert gate.is_asking()
+        let .Some(answer) = b.lookups.finished(T0) else { assert false; return }
+        assert answer.purpose == .Rehome
+    }
+}
+
+test "a move takes every link along, clears the bond and probes again" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let gate = RehomeGate.new(true)
+        b.keep_alive(T0)
+        b.uplinks.tracker.insert(1_000, b.uplinks.links[0].conn_id, T0)
+        b.uplinks.registration.srtla_id = [9u8; 256]
+        b.kill(T0)
+        let outage: Option<u64> = .Some(T0)
+        assert gate.claim(11_000, T0 + 11_000)
+        let _ = NetLogLines.take_net_lines()
+        b.uplinks.finish_rehome(mut b.poller, mut gate, mut outage, [elsewhere(9)], T0 + 11_000)
+        assert b.uplinks.pinned_remotes() == [elsewhere(9)] && b.uplinks.links.len() == 2
+        assert gate.moves == 1 && !gate.is_asking()
+        assert outage == .Some(T0 + 11_000)
+        assert b.uplinks.registration.is_probing() && b.uplinks.registration.has_connected
+        assert b.uplinks.tracker.get(1_000, T0 + 11_000) == .None
+        // The receiver only reads the first half of the id, so that half survives.
+        let id = b.uplinks.registration.srtla_id
+        assert id[..128].all({ x => x == 9 }) && !id[128..].all({ x => x == 9 })
+        for l in b.uplinks.links { assert !l.connected && l.in_flight_packets == 0 }
+        assert logged(NetLogLines.take_net_lines(), "re-homing the whole bond: 127.0.0.1 no longer resolves to")
+        assert !gate.claim(11_000, T0 + 23_000)
+    }
+}
+
+test "a failed, empty or unchanged answer leaves the bond and reports it dead" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        b.kill(T0)
+        let before = b.uplinks.pinned_remotes()
+        let (unchanged, empty): (Vec<std.sys.SocketAddr>, Vec<std.sys.SocketAddr>) = ([elsewhere(7), before[0]], [])
+        for fresh in [move unchanged, move empty] {
+            let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(true), .Some(T0))
+            assert gate.claim(11_000, T0 + 11_000)
+            let _ = NetLogLines.take_net_lines()
+            b.uplinks.finish_rehome(mut b.poller, mut gate, mut outage, fresh, T0 + 11_000)
+            assert b.uplinks.pinned_remotes() == before && gate.moves == 0 && !gate.is_asking()
+            assert outage == .Some(T0)
+            assert logged(NetLogLines.take_net_lines(), "Failed to re-establish any connections")
+        }
+    }
+}
+
+test "a bond that came back while the lookup was out stays put" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(true), .Some(T0))
+        assert gate.claim(11_000, T0 + 11_000)
+        b.keep_alive(T0 + 11_500)
+        let before = b.uplinks.pinned_remotes()
+        b.uplinks.finish_rehome(mut b.poller, mut gate, mut outage, [elsewhere(9)], T0 + 11_600)
+        assert b.uplinks.pinned_remotes() == before && gate.moves == 0 && !gate.is_asking()
+    }
+}
+
+test "each link takes the answer of its own family, and one without any is dropped" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let v6 = std.sys.SocketAddr.localhost_v6(6_000)
+        assert b.uplinks.add(mut b.poller, uplink_entries(["::1"])?, [v6], T0).len() == 1
+        b.kill(T0)
+        let gate = RehomeGate.new(true)
+        assert !b.uplinks.links.is_empty() && b.uplinks.rehome(mut b.poller, mut gate, [elsewhere(2)], T0)
+        assert b.uplinks.links.len() == 2 && b.uplinks.sockets.len_linear() == 2
+        assert b.uplinks.pinned_remotes() == [elsewhere(2)]
+        assert b.uplinks.rehome(mut b.poller, mut gate, [v6, elsewhere(3)], T0)
+        assert b.uplinks.pinned_remotes() == [elsewhere(3)]
+        // Following an answer nobody can reach would leave no links at all.
+        assert !b.uplinks.rehome(mut b.poller, mut gate, [v6], T0)
+        assert b.uplinks.links.len() == 2 && b.uplinks.pinned_remotes() == [elsewhere(3)]
+    }
+}

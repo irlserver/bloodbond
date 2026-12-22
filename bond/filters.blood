@@ -1,0 +1,134 @@
+/// The numeric filters behind round-trip and loss estimates.
+namespace bond
+
+priv fn is_finite(x: f64) -> bool { x - x == 0.0 }
+
+/// A running average in which each sample counts for `alpha` of the result.
+@derive(Copy, Show)
+pub struct Ewma {
+    pub alpha: f64
+    pub value: f64 = 0.0
+    pub initialized: bool = false
+}
+
+pub fn Ewma.new(alpha: f64) -> Ewma { Ewma { alpha } }
+
+/// Folds in `sample`. The first one becomes the average, and one that is not finite is ignored.
+pub fn Ewma.update(mut e: Ewma, sample: f64) {
+    if !is_finite(sample) { return }
+    e.value = if e.initialized { e.value * (1.0 - e.alpha) + sample * e.alpha } else { sample }
+    e.initialized = true
+}
+
+pub fn Ewma.reset(mut e: Ewma) {
+    e.value = 0.0
+    e.initialized = false
+}
+
+/// A Kalman filter that follows a value and how fast it moves.
+///
+/// The model has no time step, so velocity is per sample: milliseconds per sample when it is fed
+/// round trips.
+@derive(Copy, Show)
+pub struct Kalman {
+    pub q_value: f64
+    pub q_velocity: f64
+    pub r: f64
+    pub value: f64 = 0.0
+    pub velocity: f64 = 0.0
+    pub p: [f64; 4] = [0.0; 4]
+    pub initialized: bool = false
+}
+
+/// The tuning used for round trips.
+pub fn Kalman.for_rtt() -> Kalman { Kalman { q_value: 0.5, q_velocity: 0.1, r: 2.0 } }
+
+/// Predicts one step ahead, then corrects toward `sample`. One that is not finite is ignored.
+pub fn Kalman.update(mut k: Kalman, sample: f64) {
+    if !is_finite(sample) { return }
+    if !k.initialized {
+        k.value = sample
+        k.velocity = 0.0
+        k.p = [k.r, 0.0, 0.0, k.r]
+        k.initialized = true
+        return
+    }
+    let predicted = k.value + k.velocity
+    let p00 = k.p[0] + k.p[2] + k.p[1] + k.p[3] + k.q_value
+    let p01 = k.p[1] + k.p[3]
+    let p10 = k.p[2] + k.p[3]
+    let p11 = k.p[3] + k.q_velocity
+    let innovation = sample - predicted
+    let s = p00 + k.r
+    if s.abs() < 1e-12 { return }
+    let gain_value = p00 / s
+    let gain_velocity = p10 / s
+    k.value = predicted + gain_value * innovation
+    k.velocity = k.velocity + gain_velocity * innovation
+    k.p = [(1.0 - gain_value) * p00, (1.0 - gain_value) * p01, p10 - gain_velocity * p00, p11 - gain_velocity * p01]
+}
+
+pub fn Kalman.reset(mut k: Kalman) {
+    k.value = 0.0
+    k.velocity = 0.0
+    k.p = [0.0; 4]
+    k.initialized = false
+}
+
+@derive(Copy)
+priv struct Sample { t_ms: u64, v: f64 }
+
+/// The lowest of the samples of the last `window_ms`, in constant space.
+///
+/// This is Kathleen Nichols' filter, which BBR uses for its round-trip floor. It keeps the best three
+/// samples of successive parts of the window. The window is time and not a sample count because
+/// samples arrive anywhere from once a second to hundreds of times a second, and a count would
+/// forget the floor of a busy link within a moment. A sample leaves only when another arrives.
+@derive(Copy)
+pub struct WindowedMin {
+    pub window_ms: u64
+    priv best: Option<[Sample; 3]> = .None
+}
+
+pub fn WindowedMin.new(window_ms: u64) -> WindowedMin { WindowedMin { window_ms } }
+
+pub fn WindowedMin.reset(mut w: WindowedMin) { w.best = .None }
+
+pub fn WindowedMin.get(w: WindowedMin) -> Option<f64> {
+    match w.best { .Some(s) => .Some(s[0].v), .None => .None }
+}
+
+/// Folds in `v`, taken at `now_ms`, and returns the lowest value.
+pub fn WindowedMin.update(mut w: WindowedMin, now_ms: u64, v: f64) -> f64 {
+    let sample = Sample { t_ms: now_ms, v }
+    let win = w.window_ms
+    let fresh: [Sample; 3] = [sample, sample, sample]
+    let .Some(kept) = w.best else {
+        w.best = .Some(fresh)
+        return v
+    }
+    let s: [Sample; 3] = kept
+    if !(v > s[0].v && now_ms.saturating_sub(s[2].t_ms) <= win) {
+        w.best = .Some(fresh)
+        return v
+    }
+    if v <= s[1].v {
+        s[1] = sample
+        s[2] = sample
+    } else if v <= s[2].v {
+        s[2] = sample
+    }
+    let age = now_ms.saturating_sub(s[0].t_ms)
+    if age > win {
+        // The best has expired. With sparse samples the runner-up can have expired too.
+        s = [s[1], s[2], sample]
+        if now_ms.saturating_sub(s[0].t_ms) > win { s = [s[1], s[2], sample] }
+    } else if s[1].t_ms == s[0].t_ms && age > win / 4 {
+        s[1] = sample
+        s[2] = sample
+    } else if s[2].t_ms == s[1].t_ms && age > win / 2 {
+        s[2] = sample
+    }
+    w.best = .Some(s)
+    s[0].v
+}

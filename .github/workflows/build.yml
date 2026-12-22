@@ -1,0 +1,61 @@
+name: Build
+
+# Builds the .debs on every change, so packaging breaks on the change that broke it and not on a
+# tag. release.yml calls this same workflow, so a release ships what CI built.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Oldest glibc the packages promise to run on: 2.27 is Ubuntu 18.04, which Jetson boards use.
+  GLIBC_FLOOR: "2.27"
+
+jobs:
+  deb:
+    name: deb (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, cpu: x86_64, os: ubuntu-24.04 }
+          - { arch: arm64, cpu: aarch64, os: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.16.0"
+
+      # BLOOD_CPU=generic keeps the binary working on boards older than Blood's default CPU.
+      - name: Build
+        env:
+          BLOOD_CPU: generic
+          LINK_TARGET: ${{ matrix.cpu }}-linux-gnu.${{ env.GLIBC_FLOOR }}
+        run: BLOOD_CC="${PWD}/scripts/cc-old-glibc.sh" scripts/build-release.sh build/srtla_send
+
+      - name: Package
+        run: scripts/package-deb.sh build/srtla_send ${{ matrix.arch }} "${GLIBC_FLOOR}" dist
+
+      - name: Test the packaged binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y srt-tools
+          sudo dpkg -i dist/*.deb
+          python3 tests/end_to_end.py /usr/bin/srtla_send
+
+      - name: Install and start on the oldest supported system
+        run: docker run --rm -v "${PWD}/dist:/dist:ro" ubuntu:18.04 sh -c 'dpkg -i /dist/*.deb && srtla_send -v'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error

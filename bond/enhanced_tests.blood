@@ -1,0 +1,224 @@
+namespace bond
+
+/// Marks a link weak with this smoothed round trip.
+fn fail_link(mut l: Link, rtt_ms: f64) {
+    l.weak = true
+    for _ in 0..13u64 { l.rtt.kalman_rtt.update(rtt_ms) }
+}
+
+/// Two weak links with these round trips, which do not time out before 115 s.
+fn failing_pair(rtt_ms: [f64; 2]) -> Vec<Link> {
+    let links = test_links(2, 100_000)
+    for i in 0..2u64 {
+        links[i].last_received = .Some(110_000)
+        fail_link(mut links[i], rtt_ms[i])
+    }
+    links
+}
+
+/// Two links of which the first is idle and the second carries 40 packets.
+fn idle_and_busy() -> Vec<Link> {
+    let links = test_links(2, 100_000)
+    links[1].in_flight_packets = 40
+    links
+}
+
+fn mark_late(mut l: Link) {
+    l.weak = true
+    l.weak_for_delay = true
+}
+
+test "the role changes hands only for a clearly shorter round trip after a minimum hold" {
+    assert !sole_carrier_handover(126.0, 85.0, 10_000, 2_000, 2.0)
+    assert sole_carrier_handover(1_162.0, 406.0, 10_000, 2_000, 2.0)
+    assert !sole_carrier_handover(1_162.0, 406.0, 1_999, 2_000, 2.0)
+    assert sole_carrier_handover(800.0, 400.0, 2_000, 2_000, 2.0)
+}
+
+test "the role never changes hands on a missing measurement" {
+    assert !sole_carrier_handover(0.0, 400.0, 10_000, 2_000, 2.0)
+    assert !sole_carrier_handover(1_200.0, 0.0, 10_000, 2_000, 2.0)
+    assert !sole_carrier_handover(0.0 / 0.0, 400.0, 10_000, 2_000, 2.0)
+}
+
+test "nobody is elected while a link is healthy" {
+    provide { std.Log.Null } {
+        let links = test_links(2, 100_000)
+        fail_link(mut links[0], 900.0)
+        assert elect_sole_carrier(mut links, 100_000, true) is .None
+        assert !links[0].sole_carrier && !links[1].sole_carrier && !links[0].sole_carrier_excluded
+    }
+}
+
+test "when every link fails the fastest carries, and a slightly faster one does not take over" {
+    provide { std.Log.Null } {
+        let links = failing_pair([900.0, 1_000.0])
+        assert elect_sole_carrier(mut links, 100_000, false) == .Some(0)
+        assert links[0].sole_carrier && links[1].sole_carrier_excluded
+        assert links[0].sole_carrier_elections == 0
+        fail_link(mut links[0], 1_100.0)
+        fail_link(mut links[1], 900.0)
+        for tick in 0..10u64 { assert elect_sole_carrier(mut links, 100_000 + tick * 1_000, false) == .Some(0) }
+        assert links[0].sole_carrier_elections == 0
+    }
+}
+
+test "a much faster link takes over once the hold is served, and its share ramps up" {
+    provide { std.Log.Null } {
+        let links = failing_pair([1_200.0, 1_300.0])
+        assert elect_sole_carrier(mut links, 100_000, false) == .Some(0)
+        fail_link(mut links[1], 300.0)
+        assert elect_sole_carrier(mut links, 100_000 + SOLE_CARRIER_MIN_HOLD_MS - 1, false) == .Some(0)
+        let served = 100_000 + SOLE_CARRIER_MIN_HOLD_MS
+        assert elect_sole_carrier(mut links, served, false) == .Some(1)
+        assert links[1].sole_carrier && !links[0].sole_carrier
+        assert links[1].sole_carrier_elections == 1
+        assert links[1].rejoin_ramp_multiplier(served) < 1.0
+    }
+}
+
+test "a carrier that can no longer carry loses the role at once" {
+    provide { std.Log.Null } {
+        let links = failing_pair([900.0, 5_000.0])
+        assert elect_sole_carrier(mut links, 100_000, false) == .Some(0)
+        links[0].stall_gated = true
+        assert elect_sole_carrier(mut links, 100_100, false) == .Some(1)
+    }
+}
+
+test "among links that were never measured the one with most room is elected" {
+    provide { std.Log.Null } {
+        let links = idle_and_busy()
+        links[0].in_flight_packets = 80
+        assert elect_sole_carrier(mut links, 100_000, false) == .Some(1)
+    }
+}
+
+test "a link that was held out ramps up when the election ends" {
+    provide { std.Log.Null } {
+        let links = failing_pair([900.0, 1_000.0])
+        elect_sole_carrier(mut links, 100_000, false)
+        assert links[1].sole_carrier_excluded
+        assert elect_sole_carrier(mut links, 105_000, true) is .None
+        assert !links[1].sole_carrier_excluded && links[1].rejoin_ramp_multiplier(105_000) < 1.0
+    }
+}
+
+test "elections that come and go neither count as handovers nor restart the hold" {
+    provide { std.Log.Null } {
+        let links = failing_pair([900.0, 1_000.0])
+        let now: u64 = 100_000
+        assert elect_sole_carrier(mut links, now, false) == .Some(0)
+        for _ in 0..5u64 {
+            now += 500
+            assert elect_sole_carrier(mut links, now, true) is .None
+            now += 500
+            assert elect_sole_carrier(mut links, now, false) == .Some(0)
+        }
+        assert links[0].sole_carrier_elections == 0
+        fail_link(mut links[1], 100.0)
+        assert elect_sole_carrier(mut links, now, false) == .Some(1)
+        assert links[1].sole_carrier_elections == 1
+    }
+}
+
+test "a ramp that is running is not restarted" {
+    provide { std.Log.Null } {
+        let links = failing_pair([900.0, 1_000.0])
+        assert elect_sole_carrier(mut links, 100_000, false) == .Some(0)
+        elect_sole_carrier(mut links, 100_100, true)
+        let first = links[1].rejoin_ramp_multiplier(100_100)
+        assert first < 1.0
+        let now: u64 = 100_100
+        for _ in 0..4u64 {
+            now += 200
+            elect_sole_carrier(mut links, now, false)
+            now += 200
+            elect_sole_carrier(mut links, now, true)
+        }
+        assert links[1].rejoin_ramp_multiplier(now) > first
+    }
+}
+
+test "a late or lossy link is held out while a healthy one has room, then ramps up" {
+    provide { std.Log.Null } {
+        for lossy in [false, true] {
+            let links = idle_and_busy()
+            if lossy { links[0].loss_degraded = true } else { mark_late(mut links[0]) }
+            assert select_enhanced(mut links, .None, 100_000, true) == .Some(1)
+            assert links[0].quality_excluded
+            links[0].loss_degraded = false
+            links[0].weak = false
+            links[0].weak_for_delay = false
+            select_enhanced(mut links, .None, 100_010, true)
+            assert !links[0].quality_excluded && links[0].rejoin_ramp_multiplier(100_010) < 1.0
+        }
+    }
+}
+
+test "a late or lossy link carries when the only healthy one is over its cap" {
+    provide { std.Log.Null } {
+        for lossy in [false, true] {
+            let links = idle_and_busy()
+            if lossy { links[0].loss_degraded = true } else { mark_late(mut links[0]) }
+            links[1].cc_target_bps = 1_000_000
+            assert in_flight_cap_exceeded(links[1])
+            assert select_enhanced(mut links, .None, 100_000, true) == .Some(0)
+            assert !links[0].quality_excluded
+        }
+    }
+}
+
+test "an under-used link is ranked low but not held out" {
+    provide { std.Log.Null } {
+        let links = idle_and_busy()
+        links[0].weak = true
+        assert select_enhanced(mut links, .None, 100_000, true) == .Some(1)
+        assert !links[0].quality_excluded
+    }
+}
+
+test "when every link is late one of them still carries" {
+    provide { std.Log.Null } {
+        let links = test_links(2, 100_000)
+        for l in mut links { mark_late(mut l) }
+        let chosen = select_enhanced(mut links, .None, 100_000, true) ?? 9
+        assert links[chosen].sole_carrier && !links[chosen].quality_excluded
+        assert links[1 - chosen].quality_excluded
+    }
+}
+
+/// The soft cap of a link with this target and throughput.
+fn soft_cap(target_bps: u64, measured_bps: f64) -> f64 {
+    let l = test_link(100_000)
+    l.cc_target_bps = target_bps
+    l.bitrate.current_bitrate_bps = measured_bps
+    cc_soft_cap_multiplier(l)
+}
+
+test "a link gives up score as it nears its target rate" {
+    assert soft_cap(0, 0.0) == 1.0 && soft_cap(0, 5_000_000.0) == 1.0
+    assert soft_cap(1_000_000, 0.0) == 1.0
+    assert soft_cap(1_000_000, 500_000.0) == 0.5
+    assert soft_cap(1_000_000, 1_000_000.0) == CC_SOFT_CAP_FLOOR
+    assert soft_cap(1_000_000, 3_000_000.0) == CC_SOFT_CAP_FLOOR
+}
+
+test "the in-flight cap follows the target rate and the round trip" {
+    assert in_flight_cap_packets(0, 50.0) is .None
+    assert in_flight_cap_packets(100_000, 20.0) == .Some(1)
+    assert in_flight_cap_packets(10_000_000, 50.0) == .Some(71)
+    assert in_flight_cap_packets(10_000_000, 200.0) == .Some(284)
+}
+
+test "a link may fill its in-flight cap but not pass it" {
+    let l = test_link(100_000)
+    l.in_flight_packets = 10_000
+    assert !in_flight_cap_exceeded(l)
+    l.cc_target_bps = 10_000_000
+    let cap = in_flight_cap_packets(l.cc_target_bps, l.rtt.rtt_min_ms) ?? 0
+    l.in_flight_packets = cap
+    assert !in_flight_cap_exceeded(l)
+    l.in_flight_packets = cap + 1
+    assert in_flight_cap_exceeded(l)
+}

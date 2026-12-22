@@ -1,0 +1,137 @@
+namespace srtla_send
+
+/// The state requests work on, with nothing changed yet.
+priv struct ControlFixture {
+    settings: bond.Settings
+    window: bond.CriticalWindow
+    subscriptions: Subscriptions
+}
+
+priv fn control_fixture() -> ControlFixture {
+    ControlFixture { settings: bond.Settings {}, window: bond.CriticalWindow {}, subscriptions: Subscriptions.new() }
+}
+
+/// What the control socket answers client 1.
+priv fn ControlFixture.ask(mut f: ControlFixture, line: str) -> str {
+    socket_reply(line, mut f.settings, StatsSnapshot.new(), f.window, mut f.subscriptions, 1) ?? "nothing"
+}
+
+/// `method` with `params`, as a request with id 1.
+priv fn ControlFixture.call(mut f: ControlFixture, method: str, params: str) -> str {
+    f.ask("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params,\"id\":1}")
+}
+
+priv fn rpc_result(json: str) -> str { "{\"jsonrpc\":\"2.0\",\"result\":$json,\"id\":1}" }
+priv fn rpc_failure(code: i32, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":$code,\"message\":${json_str(message)}},\"id\":1}"
+}
+
+test "the settings an operator can change" {
+    let f = control_fixture()
+    assert f.call("set_mode", r#"{"mode":"classic"}"#) == rpc_result(r#"{"mode":"classic"}"#)
+    assert f.call("set_quality", r#"{"enabled":false}"#) == rpc_result(r#"{"enabled":false}"#)
+    assert f.call("set_stall_deselect", r#"{"enabled":false}"#) == rpc_result(r#"{"enabled":false}"#)
+    assert f.call("set_conn_timeout", r#"{"ms":7000}"#) == rpc_result(r#"{"ms":7000}"#)
+    let expected = bond.Settings { mode: .Classic, quality_enabled: false, stall_deselect: false, conn_timeout_ms: 7_000 }
+    assert f.settings == expected
+}
+
+test "the connection timeout is kept between its bounds, and the answer says what was stored" {
+    let f = control_fixture()
+    assert f.call("set_conn_timeout", r#"{"ms":0}"#) == rpc_result(r#"{"ms":1000}"#)
+    assert f.call("set_conn_timeout", r#"{"ms":18446744073709551615}"#) == rpc_result(r#"{"ms":60000}"#)
+    assert f.settings.conn_timeout_ms == 60_000
+}
+
+test "a parameter that is missing or of the wrong type changes nothing" {
+    let f = control_fixture()
+    let cases: [(str, str, str)] = [
+        ("set_mode", "null", "expected params.mode: string")
+        ("set_mode", r#"{"mode":1}"#, "expected params.mode: string")
+        ("set_mode", r#"{"mode":"turbo"}"#, "unknown mode 'turbo': use classic or enhanced")
+        ("set_quality", r#"{"enabled":0}"#, "expected params.enabled: bool")
+        ("set_stall_deselect", "[]", "expected params.enabled: bool")
+        ("set_conn_timeout", r#"{"ms":-1}"#, "expected params.ms: u64")
+        ("set_conn_timeout", r#"{"ms":5000.0}"#, "expected params.ms: u64")
+        ("subscribe", "{}", "expected params.topic: string")
+        ("subscribe", r#"{"topic":"nope"}"#, "unknown topic: nope")
+        ("unsubscribe", r#"{"subscription_id":3}"#, "expected params.subscription_id: string")
+    ]
+    for (method, params, message) in cases { assert f.call(method, params) == rpc_failure(-32602, message) }
+    assert f.settings == bond.Settings {}
+    assert f.call("nope", "null") == rpc_failure(-32601, "unknown method: nope")
+}
+
+test "a repeated parameter takes its last value" {
+    let f = control_fixture()
+    assert f.call("set_mode", r#"{"mode":"enhanced","mode":"classic"}"#) == rpc_result(r#"{"mode":"classic"}"#)
+}
+
+test "a notification takes effect and gets no answer, not even an error" {
+    let f = control_fixture()
+    assert f.ask(r#"{"jsonrpc":"2.0","method":"set_mode","params":{"mode":"classic"}}"#) == "nothing"
+    assert f.settings.mode == .Classic
+    assert f.ask(r#"{"jsonrpc":"2.0","method":"nope","id":null}"#) == "nothing"
+    assert f.ask(r#"{"jsonrpc":"1.0","method":"get_status"}"#) == "nothing"
+    assert f.ask(" \r\n") == "nothing"
+}
+
+test "a line that is no request is answered without an id" {
+    let f = control_fixture()
+    let answer = r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse error","data":"expected value at line 1 column 1"},"id":null}"#
+    assert f.ask("bad") == answer
+    assert f.ask(r#"{"jsonrpc":"1.0","method":"get_status","id":1}"#) == rpc_failure(-32600, "jsonrpc version must be \"2.0\"")
+}
+
+test "the id comes back as it was, with members sorted and numbers in their shortest form" {
+    let f = control_fixture()
+    let cases: [(str, str)] = [
+        ("18446744073709551615", "18446744073709551615")
+        ("18446744073709551616", "1.8446744073709552e+19")
+        ("-9223372036854775808", "-9223372036854775808")
+        ("[1.50,1e3,-0,1e15,1e16,1e-5,1e-6,0.1]", "[1.5,1000.0,-0.0,1000000000000000.0,1e+16,0.00001,1e-6,0.1]")
+        ("[5e-324,1.7976931348623157e308,1e-400]", "[5e-324,1.7976931348623157e+308,0.0]")
+        (r#"{"b":[],"a":{"z":null,"y":true},"b":2}"#, r#"{"a":{"y":true,"z":null},"b":2}"#)
+        (r#""\u00e9\ud83d\ude00\u0001\n\"\\\/""#, r#""é😀\u0001\n\"\\/""#)
+    ]
+    for (sent, returned) in cases {
+        assert f.ask("{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"id\":$sent}")
+            == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"unknown method: x\"},\"id\":$returned}"
+    }
+}
+
+test "the status reports the settings and what the priority listener has counted" {
+    let f = control_fixture()
+    f.settings = bond.Settings { mode: .Classic, quality_enabled: false, conn_timeout_ms: 8_000 }
+    f.window = bond.CriticalWindow { windows_received: 5, malformed_datagrams: 6, clamped_windows: 2 }
+    let status = r#"{"conn_timeout_ms":8000,"critical_clamped_windows":2,"critical_malformed_datagrams":6,"critical_windows_received":5,"mode":"classic","quality_enabled":false,"stall_ack_stale_ms":3000,"stall_deselect":true,"stall_min_in_flight":32}"#
+    assert f.ask(r#"["2.0","get_status",null,1]"#) == rpc_result(status)
+}
+
+test "a client subscribes, counts and unsubscribes" {
+    let f = control_fixture()
+    assert f.call("subscribe", r#"{"topic":"stats"}"#) == rpc_result(r#"{"subscription_id":"sub-0"}"#)
+    assert f.call("subscribe", r#"{"topic":"priority.window"}"#) == rpc_result(r#"{"subscription_id":"sub-1"}"#)
+    assert f.call("get_subscription_count", "null") == rpc_result(r#"{"count":2}"#)
+    assert f.call("unsubscribe", r#"{"subscription_id":"sub-0"}"#) == rpc_result(r#"{"removed":true}"#)
+    assert f.call("unsubscribe", r#"{"subscription_id":"sub-0"}"#) == rpc_result(r#"{"removed":false}"#)
+}
+
+test "a subscription beyond the limit is refused" {
+    let f = control_fixture()
+    for client in 2..2 + MAX_SUBSCRIPTIONS { let _ = f.subscriptions.subscribe(client, .Stats) }
+    assert f.call("subscribe", r#"{"topic":"stats"}"#) == rpc_failure(-32000, "subscription limit reached")
+}
+
+test "standard input has no subscriptions" {
+    let settings = bond.Settings {}
+    let cases: [(str, str)] = [
+        ("subscribe", "subscribe is only available on the Unix control socket (--control-socket)")
+        ("unsubscribe", "unsubscribe is only available on the Unix control socket (--control-socket)")
+        ("get_subscription_count", "unknown method: get_subscription_count")
+    ]
+    for (method, message) in cases {
+        let line = "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"id\":1}"
+        assert stdin_reply(line, mut settings, StatsSnapshot.new(), bond.CriticalWindow {}) == .Some(rpc_failure(-32601, message))
+    }
+}

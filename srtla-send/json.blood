@@ -1,0 +1,107 @@
+/// JSON values, and writing them.
+namespace srtla_send
+
+pub struct JsonMember { pub key: str, pub value: Json }
+
+/// A JSON value. An object keeps its members as they were written, repeated keys included.
+pub enum Json {
+    Null
+    Bool(bool)
+    Uint(u64)
+    /// Always negative.
+    Int(i64)
+    Float(f64)
+    Str(str)
+    List(Vec<Json>)
+    Object(Vec<JsonMember>)
+}
+
+/// The member called `key`. The last one wins when a key is repeated.
+pub fn Json.member(v: Json, key: str) -> Option<view Json> {
+    let .Object(members) = v else { return .None }
+    for i in 0..members.len() {
+        let at = members.len() - 1 - i
+        if members[at].key == key { return .Some(members[at].value) }
+    }
+    .None
+}
+
+/// The string member called `key`.
+pub fn Json.str_member(v: Json, key: str) -> Option<str> {
+    match v.member(key)? { .Str(s) => .Some(s.clone()), _ => .None }
+}
+
+pub fn Json.bool_member(v: Json, key: str) -> Option<bool> {
+    match v.member(key)? { .Bool(b) => .Some(b), _ => .None }
+}
+
+pub fn Json.u64_member(v: Json, key: str) -> Option<u64> {
+    match v.member(key)? { .Uint(n) => .Some(n), _ => .None }
+}
+
+/// Appends `v` in its shortest form, object members sorted by key.
+pub fn push_json(mut out: std.bytes.Bytes, v: Json) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str("$b")
+        .Uint(n) => out.push_u64(n)
+        .Int(n) => out.push_i64(n)
+        .Float(x) => out.push_str(json_f64(x))
+        .Str(s) => std.json.push_str(mut out, s)
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Object(members) => push_json_members(mut out, members)
+    }
+}
+
+priv fn push_json_members(mut out: std.bytes.Bytes, members: Vec<JsonMember>) {
+    let order: Vec<u64> = [i for i in 0..members.len()]
+    order.sort_by() { (a: u64, b: u64) -> Ordering =>
+        let by_key = std.bytes.cmp(members[a].key, members[b].key)
+        if by_key is .Equal { a.cmp(b) } else { by_key }
+    }
+    out.push_byte('{')
+    let first = true
+    for i in 0..order.len() {
+        let m = order[i]
+        if i + 1 < order.len() && members[order[i + 1]].key == members[m].key { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, members[m].key)
+        out.push_byte(':')
+        push_json(mut out, members[m].value)
+    }
+    out.push_byte('}')
+}
+
+/// `x` as JSON: the shortest decimal that reads back as `x`, always with a point or an exponent, or
+/// `null` when it is not finite.
+pub fn json_f64(x: f64) -> str { std.json.encode<f64>(x) }
+
+pub fn json_str(s: str) -> str { std.json.encode<str>(s) }
+
+pub fn json_text(v: Json) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, v)
+    std.text.from_utf8_lossy(out)
+}
+
+/// One member of an object, with its value already written as JSON.
+pub struct JsonField { pub key: str, pub json: str }
+
+/// An object with `fields` in the order given. The keys must need no escaping.
+pub fn json_object(fields: Vec<JsonField>) -> str {
+    let out = "{"
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${fields[i].key}\":${fields[i].json}")
+    }
+    out.push("}")
+    out
+}

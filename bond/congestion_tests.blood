@@ -1,0 +1,124 @@
+namespace bond
+
+/// Recovers a window of 5000 whose last loss was `quiet_ms` ago, and returns how much it grew.
+fn recovered_window(quiet_ms: u64, fast: bool, velocity: f64) -> i32 needs { std.Log } {
+    let c = Congestion { last_nak_time_ms: 1_000_000 - quiet_ms, fast_recovery_mode: fast }
+    let window: i32 = 5_000
+    c.perform_window_recovery(mut window, true, velocity, "test", 1_000_000)
+    window - 5_000
+}
+
+test "recovery speeds up with the time since the last loss" {
+    provide { std.Log.Null } {
+        assert recovered_window(2_000, false, 0.0) == 0
+        assert recovered_window(3_000, false, 0.0) == 7
+        assert recovered_window(5_000, false, 0.0) == 7
+        assert recovered_window(6_000, false, 0.0) == 15
+        assert recovered_window(8_000, false, 0.0) == 30
+        assert recovered_window(10_500, false, 0.0) == 60
+        assert recovered_window(500, true, 0.0) == 0
+        assert recovered_window(3_000, true, 0.0) == 15
+        assert recovered_window(11_000, true, 0.0) == 120
+    }
+}
+
+test "a rising round trip halves recovery" {
+    provide { std.Log.Null } {
+        assert recovered_window(10_500, false, 5.0) == 30
+        assert recovered_window(3_000, false, 5.0) == 3
+        assert recovered_window(10_500, false, 2.0) == 60
+    }
+}
+
+test "a link without any loss recovers at full speed but not more than once a second" {
+    provide { std.Log.Null } {
+        let c = Congestion {}
+        let window: i32 = 5_000
+        c.perform_window_recovery(mut window, true, 0.0, "test", 1_000_000)
+        assert window == 5_060 && c.last_window_increase_ms == 1_000_000
+        c.perform_window_recovery(mut window, true, 0.0, "test", 1_001_000)
+        assert window == 5_060
+        c.fast_recovery_mode = true
+        c.perform_window_recovery(mut window, true, 0.0, "test", 1_000_300)
+        assert window == 5_060
+        c.perform_window_recovery(mut window, true, 0.0, "test", 1_000_301)
+        assert window == 5_180
+        c.perform_window_recovery(mut window, false, 0.0, "test", 1_009_000)
+        assert window == 5_180
+    }
+}
+
+test "recovery stops at the largest window and ends the fast mode" {
+    provide { std.Log.Null } {
+        let c = Congestion { fast_recovery_mode: true }
+        let window: i32 = 11_900
+        c.perform_window_recovery(mut window, true, 0.0, "test", 1_000_000)
+        assert window == 12_020 && !c.fast_recovery_mode
+        window = 59_990
+        c.perform_window_recovery(mut window, true, 0.0, "test", 1_002_000)
+        assert window == 60_000
+    }
+}
+
+test "an ACK grows the window by 29 only when it is filled, in both modes" {
+    provide { std.Log.Null } {
+        for case in [(1_500i32, 3i32, 1_529i32), (5_000, 3, 5_000), (3_000, 3, 3_000), (59_990, 100, 60_000), (1_500, 2_147_484, 1_529)] {
+            let classic = case.0
+            grow_window_classic(mut classic, case.1, 100, "test")
+            assert classic == case.2
+            let enhanced = case.0
+            let c = Congestion {}
+            c.grow_window(mut enhanced, case.1, "test", 1_000_000)
+            assert enhanced == case.2
+        }
+    }
+}
+
+test "ACKs end fast recovery at a window of 12000" {
+    provide { std.Log.Null } {
+        let c = Congestion { fast_recovery_mode: true, fast_recovery_start_ms: 1_000_000 }
+        let window: i32 = 11_942
+        c.grow_window(mut window, 100, "test", 1_000_000)
+        assert window == 11_971 && c.fast_recovery_mode
+        c.grow_window(mut window, 100, "test", 1_000_000)
+        assert window == 12_000 && !c.fast_recovery_mode
+    }
+}
+
+test "losses within a second of each other form a burst" {
+    provide { std.Log.Null } {
+        let c = Congestion {}
+        let window: i32 = 20_000
+        for step in [(1_000_000u64, 0i32), (1_000_500, 2), (1_000_500, 3), (1_001_500, 0)] {
+            c.handle_nak(mut window, 100, "test", step.0)
+            assert c.nak_burst_count == step.1
+        }
+        assert c.nak_count == 4 && window == 19_600 && c.last_nak_time_ms == 1_001_500
+        assert c.time_since_last_nak_ms(1_002_000) == Option.Some(500)
+        assert Congestion {}.time_since_last_nak_ms(5) is .None
+    }
+}
+
+test "a burst is forgotten after a second without loss" {
+    provide { std.Log.Null } {
+        let c = Congestion { last_nak_time_ms: 1_000_000, nak_burst_count: 3, nak_burst_start_time_ms: 999_900 }
+        let window: i32 = 19_700
+        c.perform_window_recovery(mut window, true, 0.0, "test", 1_000_999)
+        assert c.nak_burst_count == 3
+        c.perform_window_recovery(mut window, true, 0.0, "test", 1_001_000)
+        assert c.nak_burst_count == 0 && c.nak_burst_start_time_ms == 0
+    }
+}
+
+test "a collapsed window enters fast recovery and never goes under one packet" {
+    provide { std.Log.Null } {
+        let c = Congestion {}
+        let window: i32 = 2_150
+        c.handle_nak(mut window, 1, "test", 5_000)
+        assert window == 2_050 && !c.fast_recovery_mode
+        c.handle_nak(mut window, 2, "test", 5_001)
+        assert window == 1_950 && c.fast_recovery_mode && c.fast_recovery_start_ms == 5_001
+        for i in 0..20i32 { c.handle_nak(mut window, i, "test", 5_002) }
+        assert window == 1_000
+    }
+}

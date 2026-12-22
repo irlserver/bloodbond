@@ -1,0 +1,49 @@
+namespace srtla_send
+
+test "loopback is on an interface with an index" {
+    provide { NetSys } {
+        for ip in ["127.0.0.1", "::1"] {
+            let name = interface_name_for_ip(std.sys.IpAddr.parse(ip)?)?
+            assert name.starts_with("lo")
+            assert interface_index(name)? > 0
+        }
+    }
+}
+
+test "an interface name nobody has, or that C can't read, is an error" {
+    provide { NetSys } {
+        let unknown = try { let _ = interface_index("nosuchif0")?; Vec.new<str>() } catch { why => why.reasons() }
+        assert unknown[0] == "if_nametoindex"
+        let nul = try { let _ = interface_index("lo\0eth0")?; Vec.new<str>() } catch { why => why.reasons() }
+        assert nul == ["interface name contains a NUL byte"]
+    }
+}
+
+test "an uplink is pinned to the interface that carries its address" {
+    if std.os.linux() { return }
+    provide { NetLogged } {
+        for (ip, level, option) in [("127.0.0.1", 0i32, 25i32), ("::1", 41i32, 125i32)] {
+            let source = std.sys.IpAddr.parse(ip)?
+            let index = interface_index(interface_name_for_ip(source)?)?
+            let _ = NetLogLines.take_net_lines()
+            let s = UplinkSocket.open(source, std.sys.SocketAddr.from_ip(source, 9), 1)?
+            defer s.close()
+            assert std.os.get_option(s.fd, level, option)?.to_u32() == index
+            let lines = NetLogLines.take_net_lines()
+            assert lines[lines.len() - 1]
+                == "debug srtla_send::net::apple: uplink $ip bound to interface lo0 (index $index)"
+        }
+    }
+}
+
+test "a buffer size the system refuses is a warning, not a failure" {
+    provide { NetLogged } {
+        let l = loopback_receiver()?
+        defer l.close()
+        let _ = NetLogLines.take_net_lines()
+        enlarge_buffer(l.fd, 0x7fff, "send")
+        let why = os_error_text(std.os.ENOPROTOOPT)
+        assert NetLogLines.take_net_lines()
+            == ["warn srtla_send::net::socket: Failed to set send buffer size to 104857600: $why"]
+    }
+}

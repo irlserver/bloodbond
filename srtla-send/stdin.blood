@@ -1,0 +1,59 @@
+/// Requests typed or piped into the program, answered on standard output.
+namespace srtla_send
+
+/// Standard input, one request per line.
+pub struct StdinRequests {
+    priv rest: std.bytes.Bytes
+    /// Whether the poller says when there is something to read. It does not for a file, where some
+    /// systems refuse and others say nothing about the end. Reading a file never waits anyway.
+    priv watched: bool = false
+    priv ended: bool = false
+}
+
+pub fn StdinRequests.open(mut poller: std.sys.Poller) -> StdinRequests needs { std.sys.Fs, std.sys.Poll } {
+    let watched = !stdin_is_file()
+        && (try std.sys.Poll.register(mut poller, 0, Source.Stdin.token(), std.sys.Interest.of(.Readable))) is .Ok
+    StdinRequests { rest: std.bytes.Bytes.new(), watched }
+}
+
+priv fn stdin_is_file() -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Stdio.stdin_stat() ?? return false
+    stat.kind is .File
+}
+
+/// When to call `ready` without having been woken, which is at once for input nobody can wait for.
+pub fn StdinRequests.next_deadline(s: StdinRequests) -> Option<u64> {
+    if s.watched || s.ended { .None } else { .Some(0) }
+}
+
+/// Reads once, and answers the lines that are complete. Input that ends, cannot be read or is not
+/// UTF-8 ends the reading for good, and so does an answer that cannot be written.
+pub fn StdinRequests.ready(
+    mut s: StdinRequests,
+    mut poller: std.sys.Poller,
+    mut settings: bond.Settings,
+    stats: StatsSnapshot,
+    window: bond.CriticalWindow,
+) needs { std.sys.Stdio, std.sys.Poll } {
+    if s.ended { return }
+    let more = (std.sys.Stdio.read_in_max(mut s.rest, CLIENT_READ_BYTES) ?? 0) > 0
+    let going = true
+    while going && std.bytes.find_byte_opt(s.rest, 10) is .Some(end) {
+        going = answer_stdin_line(s.rest.view_of()[..end], mut settings, stats, window)
+        s.rest.consume(end + 1)
+    }
+    if more && going { return }
+    if going { let _ = answer_stdin_line(s.rest.view_of(), mut settings, stats, window) }
+    s.rest.clear()
+    s.ended = true
+    if s.watched { let _ = try std.sys.Poll.deregister(mut poller, 0) }
+}
+
+/// Answers one request, and returns whether to go on.
+priv fn answer_stdin_line(line: [u8], mut settings: bond.Settings, stats: StatsSnapshot, window: bond.CriticalWindow) -> bool
+    needs { std.sys.Stdio }
+{
+    let text = std.text.from_utf8_slice(line) ?? return false
+    let reply = stdin_reply(text, mut settings, stats, window) ?? return true
+    (try std.sys.Stdio.write_out("$reply\n")) is .Ok
+}

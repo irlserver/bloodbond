@@ -1,0 +1,35 @@
+name: Follow the Rust version
+
+# Opens an issue for each change in irlserver/srtla_send that isn't ported yet.
+# See "Following the Rust version" in AGENTS.md.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# Two runs at once could open the same issue twice.
+concurrency: upstream
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: bloodbond
+      - uses: actions/checkout@v7
+        with:
+          repository: irlserver/srtla_send
+          ref: main
+          fetch-depth: 0
+          path: srtla_send
+      - name: Open issues
+        working-directory: bloodbond
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/watch-upstream.py ../srtla_send --create

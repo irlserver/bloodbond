@@ -1,0 +1,80 @@
+namespace srtla_send
+
+priv const STATS_TEST_NOW_MS: u64 = 100_000
+
+/// The statistics of one link on 127.0.0.1 that has not registered yet.
+priv fn unregistered_stats() -> StatsSnapshot {
+    let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+    let links = [bond.Link.new(1, "127.0.0.1:19875 via 127.0.0.1", ip, STATS_TEST_NOW_MS, 1)]
+    let filter = bond.WeakLinkFilter.new()
+    let controller = bond.LinkCcController.new()
+    let verdicts = filter.classify(links, 0)
+    let congestion = controller.tick_all(links, STATS_TEST_NOW_MS)
+    StatsSnapshot.collect(links, bond.Settings {}, .Some(verdicts), .Some(congestion), STATS_TEST_NOW_MS)
+}
+
+/// `l` registered, busy, and with a different value for everything it measures.
+priv fn busy_link(l: LinkStats) -> LinkStats {
+    let busy = LinkStats { connected: true, window: 7_000, in_flight: 9, weight: 2, quality_multiplier: 0.35, ..l.clone() }
+    let m = busy.measured
+    m.rtt_ms = 81.9
+    m.rtt_min_ms = 40.5
+    m.rtt_velocity = -2.5e-7
+    m.nak_count = 3
+    m.bitrate_mbps = 2.5
+    m.stall_latched = true
+    m.stall_gate_events = 4
+    m.sole_carrier = true
+    m.sole_carrier_elections = 5
+    m.silence_pulls = 6
+    m.data_packets_queued_total = 1_001
+    m.srtla_ack_entries_total = 990
+    m.last_srtla_ack_age_ms = .Some(17)
+    busy.measured = m
+    busy
+}
+
+test "a snapshot in the documented order, and sorted" {
+    let documented = r#"{"mode":"enhanced","quality_enabled":true,"active_links":0,"total_links":1,"total_window":0,"total_in_flight":0,"weak_link_estimated_max_delay_ms":0,"weak_link_selected_delay_ms":0,"negotiated_latency_ms":0,"links":[{"ip":"127.0.0.1","label":"127.0.0.1:19875 via 127.0.0.1","connected":false,"timed_out":false,"window":20000,"in_flight":0,"rtt_ms":0,"nak_count":0,"bitrate_bytes_per_sec":0,"rtt_min_ms":200.0,"rtt_velocity":0.0,"base_score":-1,"quality_multiplier":1.1,"weak":false,"weak_reason":"bypassed","weak_share_permille":0,"weak_threshold_permille":0,"cc_state":"bootstrap","cc_climb_mode":"normal","cc_target_bps":100000,"cc_rtt_ewma_ms":0.0,"cc_rtt_var_ms":0.0,"cc_rtt_min_ms":0.0,"cc_loss_permille":0,"cc_loss_ewma":0.0,"cc_loss_degraded":false,"batch_regime":"normal","stall_gated":false,"stall_gate_events":0,"weight":1,"silence_pulls":0,"sole_carrier":false,"sole_carrier_excluded":false,"sole_carrier_elections":0,"in_flight_cap_packets":2,"in_flight_cap_active":false,"data_packets_queued_total":0,"srtla_ack_entries_total":0,"srtla_ack_epoch":1}]}"#
+    let sorted = r#"{"active_links":0,"links":[{"base_score":-1,"batch_regime":"normal","bitrate_bytes_per_sec":0,"cc_climb_mode":"normal","cc_loss_degraded":false,"cc_loss_ewma":0.0,"cc_loss_permille":0,"cc_rtt_ewma_ms":0.0,"cc_rtt_min_ms":0.0,"cc_rtt_var_ms":0.0,"cc_state":"bootstrap","cc_target_bps":100000,"connected":false,"data_packets_queued_total":0,"in_flight":0,"in_flight_cap_active":false,"in_flight_cap_packets":2,"ip":"127.0.0.1","label":"127.0.0.1:19875 via 127.0.0.1","nak_count":0,"quality_multiplier":1.1,"rtt_min_ms":200.0,"rtt_ms":0,"rtt_velocity":0.0,"silence_pulls":0,"sole_carrier":false,"sole_carrier_elections":0,"sole_carrier_excluded":false,"srtla_ack_entries_total":0,"srtla_ack_epoch":1,"stall_gate_events":0,"stall_gated":false,"timed_out":false,"weak":false,"weak_reason":"bypassed","weak_share_permille":0,"weak_threshold_permille":0,"weight":1,"window":20000}],"mode":"enhanced","negotiated_latency_ms":0,"quality_enabled":true,"total_in_flight":0,"total_links":1,"total_window":0,"weak_link_estimated_max_delay_ms":0,"weak_link_selected_delay_ms":0}"#
+    assert unregistered_stats().to_json(.Documented) == documented
+    assert unregistered_stats().to_json(.Sorted) == sorted
+}
+
+test "before the first tick there are no links" {
+    assert StatsSnapshot.new().to_json(.Sorted) == r#"{"active_links":0,"links":[],"mode":"enhanced","negotiated_latency_ms":0,"quality_enabled":true,"total_in_flight":0,"total_links":0,"total_window":0,"weak_link_estimated_max_delay_ms":0,"weak_link_selected_delay_ms":0}"#
+}
+
+test "the age of the last SRTLA ACK is only there once one has come" {
+    let stats = unregistered_stats()
+    stats.links[0] = busy_link(stats.links[0])
+    assert stats.to_json(.Documented).contains(r#""srtla_ack_entries_total":990,"last_srtla_ack_age_ms":17,"srtla_ack_epoch":1}"#)
+}
+
+test "a link nobody has judged is reported as unknown, with no cap" {
+    let links = bond.test_links(1, STATS_TEST_NOW_MS)
+    let json = StatsSnapshot.collect(links, bond.Settings {}, .None, .None, STATS_TEST_NOW_MS).to_json(.Documented)
+    assert json.contains(r#""weak":false,"weak_reason":"unknown","weak_share_permille":0,"weak_threshold_permille":0,"cc_state":"unknown","cc_climb_mode":"normal","cc_target_bps":0,"#)
+    assert json.contains(r#""in_flight_cap_packets":0,"in_flight_cap_active":false"#)
+}
+
+test "totals count the links that are connected and heard from" {
+    let links = bond.test_links(3, STATS_TEST_NOW_MS)
+    for i in 0..3u64 { links[i].window = 1_000 * (i.to_i32() + 1); links[i].in_flight_packets = i.to_i32() + 1 }
+    links[2].connected = false
+    links[1].last_received = .Some(STATS_TEST_NOW_MS - 60_000)
+    let stats = StatsSnapshot.collect(links, bond.Settings {}, .None, .None, STATS_TEST_NOW_MS)
+    assert stats.active_links() == 1
+    assert stats.total_window() == 1_000
+    assert stats.total_in_flight() == 1
+    assert stats.links[1].timed_out
+}
+
+test "classic mode reports quality scoring as off, whatever the setting" {
+    let links = bond.test_links(1, STATS_TEST_NOW_MS)
+    let settings = bond.Settings { mode: .Classic, negotiated_latency_ms: 2_000 }
+    let stats = StatsSnapshot.collect(links, settings, .None, .None, STATS_TEST_NOW_MS)
+    assert stats.links[0].quality_multiplier == 1.0
+    assert stats.to_json(.Documented).starts_with(r#"{"mode":"classic","quality_enabled":false,"active_links":1,"#)
+    assert stats.to_json(.Documented).contains(r#""negotiated_latency_ms":2000,"#)
+}

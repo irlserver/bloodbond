@@ -1,0 +1,82 @@
+/// The report written to the log every 30 seconds.
+namespace srtla_send
+
+priv const STATUS_LOG: str = "srtla_send::sender::status"
+
+priv fn status_line(text: str) needs { std.Log } {
+    std.Log.log(.Info, STATUS_LOG, text)
+}
+
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, decimals) }
+
+priv fn seconds_ago(at_ms: Option<u64>, now_ms: u64) -> str {
+    let .Some(at) = at_ms else { return "never" }
+    "${fixed(now_ms.saturating_sub(at).to_f64() / 1000.0, 1)}s ago"
+}
+
+/// `last_sent` holds, for each link, when its socket last accepted a packet.
+pub fn log_status(
+    links: [bond.Link],
+    last_sent: [Option<u64>],
+    last_selected: Option<u64>,
+    settings: bond.Settings,
+    now_ms: u64,
+) needs { std.Log } {
+    if !std.Log.enabled(.Info, STATUS_LOG) { return }
+    let total = links.len()
+    let active: u64 = 0
+    let in_flight: u64 = 0
+    let mbps = 0.0
+    for link in links {
+        if !link.is_timed_out(now_ms) { active += 1 }
+        in_flight += std.num.max(link.in_flight_packets, 0).to_u64()
+        mbps = mbps + link.telemetry(now_ms).bitrate_mbps
+    }
+    let of_total = if total > 0 { active.to_f64() / total.to_f64() * 100.0 } else { 0.0 }
+    let capacity = total * wire.PACKET_LOG_SIZE
+    let used = if capacity > 0 { in_flight.to_f64() / capacity.to_f64() * 100.0 } else { 0.0 }
+
+    status_line("Connection Status Report:")
+    status_line("  Total connections: $total")
+    status_line("  Total bitrate: ${fixed(mbps, 2)} Mbps")
+    status_line("  Active connections: $active (${fixed(of_total, 1)}%)")
+    status_line("  Timed out connections: ${total - active}")
+    status_line("  Mode: ${settings.mode.name()}")
+    status_line(match settings.mode {
+        .Classic => "    (quality scoring not applicable)"
+        .Enhanced => if settings.quality_enabled { "    Quality: ON" } else { "    Quality: OFF" }
+    })
+    status_line("  Packet log: $in_flight entries used (${fixed(used, 1)}% of capacity)")
+    match last_selected {
+        .None => status_line("  Last selected: none")
+        .Some(i) if i < total => status_line("  Last selected: ${links[i].label}")
+        .Some(i) => std.Log.log(.Warn, STATUS_LOG, "  Last selected index $i is out of bounds!")
+    }
+    for i in 0..total { log_link_status(i, links[i], last_sent[i], now_ms) }
+
+    if active == 0 {
+        std.Log.log(.Warn, STATUS_LOG, "No active connections available!")
+    } else if active < total / 2 {
+        std.Log.log(.Warn, STATUS_LOG, "Less than half of connections are active")
+    }
+}
+
+priv fn log_link_status(i: u64, link: bond.Link, last_sent: Option<u64>, now_ms: u64) needs { std.Log } {
+    let t = link.telemetry(now_ms)
+    let state = if link.is_timed_out(now_ms) { "TIMED_OUT" } else { "ACTIVE" }
+    let score = match t.base_score {
+        -1 => "DISCONNECTED"
+        0 => "AT_CAPACITY"
+        s => "$s"
+    }
+    let heard = seconds_ago(t.last_received_ms, now_ms)
+    let sent = seconds_ago(last_sent, now_ms)
+    status_line(
+        "    [$i] $state ${link.label} - Score: $score - Last recv/send: $heard/$sent - Window: ${link.window} - In-flight: ${link.in_flight_packets} - Bitrate: ${fixed(t.bitrate_mbps, 2)} Mbps",
+    )
+    if t.estimated_rtt_ms <= 0.0 { return }
+    let measured = seconds_ago(.Some(t.last_rtt_measurement_ms), now_ms)
+    status_line(
+        "        RTT: kalman=${fixed(t.rtt_ms, 1)}ms, velocity=${fixed(t.rtt_velocity, 2)}ms/s, jitter=${fixed(t.rtt_jitter_ms, 1)}ms, stable=${t.rtt_stable} (last: $measured)",
+    )
+}

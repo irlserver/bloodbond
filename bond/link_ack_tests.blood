@@ -1,0 +1,321 @@
+namespace bond
+
+/// The two sequences before the wrap and the three after it.
+const ACROSS_WRAP: [i32; 5] = [0x7fff_fffe, 0x7fff_ffff, 0, 1, 2]
+
+fn link_carrying(seqs: [i32]) -> Link {
+    let l = test_link(1_000)
+    for seq in seqs { l.register_packet(seq, 1_000) }
+    l
+}
+
+/// A link that carries sequence 30 as a resend.
+fn link_with_resend() -> Link {
+    let l = link_carrying([30])
+    l.register_packet(30, 1_010)
+    l
+}
+
+test "a cumulative ACK settles what it covers and times the last packet" {
+    let l = link_carrying([10, 20, 30])
+    l.handle_srt_ack(20, 1_040, true)
+    assert l.highest_acked_seq == 20 && l.in_flight_packets == 1 && l.packet_log.contains(30)
+    assert l.rtt.estimated_rtt_ms == 40.0
+    l.handle_srt_ack(20, 5_000, true)
+    l.handle_srt_ack(10, 5_000, true)
+    assert l.highest_acked_seq == 20 && l.in_flight_packets == 1 && l.rtt.estimated_rtt_ms == 40.0
+}
+
+test "every link settles a cumulative ACK and only the one that carried it is timed" {
+    let links = test_links(3, 1_000)
+    for seq in [10i32, 20, 30] { links[0].register_packet(seq, 1_000) }
+    for seq in [15i32, 30] { links[1].register_packet(seq, 1_000) }
+    links[2].register_packet(100, 1_000)
+    for i in 0..links.len() { links[i].handle_srt_ack(30, 1_040, i == 0) }
+    assert links[0].in_flight_packets == 0 && links[0].rtt.kalman_rtt.initialized
+    assert links[1].in_flight_packets == 0 && !links[1].rtt.kalman_rtt.initialized
+    assert links[2].in_flight_packets == 1
+}
+
+test "cumulative ACKs keep working across the wrap" {
+    let l = link_carrying(ACROSS_WRAP)
+    l.handle_srt_ack(0x7fff_fffe, 1_040, true)
+    assert l.in_flight_packets == 4 && l.rtt.estimated_rtt_ms == 40.0
+    l.handle_srt_ack(0, 1_060, true)
+    assert l.highest_acked_seq == 0 && l.in_flight_packets == 2 && l.rtt.estimated_rtt_ms > 40.0
+    l.handle_srt_ack(2, 1_080, true)
+    assert l.in_flight_packets == 0 && l.packet_log.is_empty()
+}
+
+test "a range across the wrap takes only what it covers" {
+    let l = link_carrying(ACROSS_WRAP)
+    l.register_packet(3, 1_000)
+    l.register_packet(50, 1_000)
+    l.handle_srt_ack(0x7fff_fffe, 1_010, false)
+    l.handle_srt_ack(2, 1_020, false)
+    assert l.highest_acked_seq == 2 && l.in_flight_packets == 2
+    assert l.packet_log.contains(3) && l.packet_log.contains(50)
+}
+
+test "an ACK far past the wrap sweeps the log" {
+    let l = link_carrying([0x7fff_ffff])
+    l.handle_srt_ack(0x7fff_ffff, 1_010, false)
+    l.register_packet(500, 2_000)
+    l.register_packet(1_000, 2_000)
+    l.handle_srt_ack(500, 2_050, true)
+    assert l.highest_acked_seq == 500 && l.in_flight_packets == 1 && l.packet_log.contains(1_000)
+    assert l.rtt.estimated_rtt_ms == 50.0
+}
+
+test "a walk of 64 leaves older entries and a wider sweep takes them" {
+    for case in [(164i32, 1i32), (165, 0)] {
+        let l = link_carrying([100])
+        l.handle_srt_ack(100, 1_010, false)
+        l.register_packet(90, 1_020)
+        l.handle_srt_ack(case.0, 1_030, false)
+        assert l.in_flight_packets == case.1
+    }
+}
+
+test "an ACK more than half the space ahead is stale" {
+    let l = link_carrying([10])
+    l.handle_srt_ack(10, 1_040, false)
+    l.register_packet(20, 1_000)
+    l.handle_srt_ack(0x4000_0010, 1_050, false)
+    assert l.highest_acked_seq == 10 && l.in_flight_packets == 1
+}
+
+test "the top bit of an ACK is ignored" {
+    let l = link_carrying([30])
+    l.handle_srt_ack(-2_147_483_618, 1_040, true)
+    assert l.highest_acked_seq == 30 && l.packet_log.is_empty() && l.rtt.estimated_rtt_ms == 40.0
+}
+
+test "a new session forgets sequences and keeps the window" {
+    let l = link_carrying([10, 20])
+    l.handle_srt_ack(20, 1_040, false)
+    l.register_packet(0x4000_0100, 2_000)
+    l.handle_srt_ack(0x4000_0100, 2_040, false)
+    assert l.highest_acked_seq == 20
+
+    l.probe_log.insert(42, Probe { sent_ms: 1_000, ambiguous: false })
+    l.pending_naks.insert(43, PendingNak { sent_ms: 1_000, nak_ms: 1_010 })
+    l.window = 12_345
+    l.reset_srt_session()
+    assert l.probe_log.is_empty() && l.pending_naks.is_empty() && l.packet_log.is_empty()
+    assert l.in_flight_packets == 0 && l.window == 12_345
+    l.register_packet(0x4000_0100, 2_000)
+    l.handle_srt_ack(0x4000_0100, 2_040, false)
+    assert l.highest_acked_seq == 0x4000_0100 && l.in_flight_packets == 0
+}
+
+test "the log grows past its first size" {
+    let l = test_link(1_000)
+    for seq in 0..266i32 { l.register_packet(seq, 1_000) }
+    assert l.in_flight_packets == 266
+    l.handle_srt_ack(261, 1_010, true)
+    assert l.in_flight_packets == 4
+}
+
+test "the ACK of a resend settles it and times nothing" {
+    provide { std.Log.Null } {
+        for by_srtla in [false, true] {
+            // First a repeat on the same link, then a copy that only its flag shows to be a resend.
+            for flagged in [false, true] {
+                let l = test_link(900)
+                l.rtt.update_estimate(50, 950)
+                l.register_packet(30, 1_000)
+                if flagged {
+                    assert l.handle_nak(30, false, 1_020)
+                    let packet: Vec<u8> = b"\x00\x00\x00\x1e\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                    let _ = l.queue_data_packet(packet, .Some(30), 1_029)
+                    assert l.take_batch(1_029).len() == 1
+                } else {
+                    l.register_packet(30, 1_029)
+                }
+                assert l.logged_send(30) == Option.Some(.None)
+                l.register_packet(31, 1_030)
+                if by_srtla {
+                    assert l.handle_srtla_ack_specific(30, false, 1_031)
+                    assert l.last_ack_or_rtt_sample_ms == 1_031
+                } else {
+                    l.handle_srt_ack(30, 1_031, true)
+                }
+                assert !l.packet_log.contains(30) && l.in_flight_packets == 1
+                assert l.rtt.rtt_min_ms == 50.0 && l.get_smooth_rtt_ms() == 50.0
+            }
+        }
+    }
+}
+
+test "the log tells first sends, resends and strangers apart" {
+    let l = link_carrying([5])
+    assert l.logged_send(5) == Option.Some(.Some(1_000))
+    l.register_packet(5, 1_010)
+    assert l.logged_send(5) == Option.Some(.None)
+    assert l.logged_send(6) is .None
+}
+
+test "an SRTLA ACK proves delivery and times the packet" {
+    provide { std.Log.Null } {
+        let l = link_carrying([100, 200, 300])
+        assert l.handle_srtla_ack_specific(200, true, 1_050)
+        assert l.in_flight_packets == 2 && l.last_ack_or_rtt_sample_ms == 1_050 && l.get_smooth_rtt_ms() == 50.0
+        assert !l.handle_srtla_ack_specific(999, true, 1_060)
+        assert l.in_flight_packets == 2 && l.last_ack_or_rtt_sample_ms == 1_050
+    }
+}
+
+test "an SRTLA ACK with an impossible round trip settles the packet untimed" {
+    provide { std.Log.Null } {
+        let l = link_carrying([100, 200])
+        assert l.handle_srtla_ack_specific(100, false, 1_000)
+        assert l.handle_srtla_ack_specific(200, false, 21_000)
+        assert !l.rtt.kalman_rtt.initialized && l.in_flight_packets == 0
+    }
+}
+
+test "the window grows on the count after the ACK" {
+    provide { std.Log.Null } {
+        let l = link_carrying([100, 200, 300])
+        l.window = 1_500
+        assert l.handle_srtla_ack_specific(100, true, 1_010)
+        assert l.window == 1_529
+        l.window = 5_000
+        for seq in [400i32, 500, 600, 700] { l.register_packet(seq, 1_000) }
+        assert l.in_flight_packets == 6 && l.handle_srtla_ack_specific(200, false, 1_010)
+        assert l.window == 5_000
+        for seq in [800i32, 900] { l.register_packet(seq, 1_000) }
+        assert l.handle_srtla_ack_specific(300, false, 1_010)
+        assert l.window == 5_029 && l.in_flight_packets == 6
+    }
+}
+
+test "any ACK in the bond grows a link that has heard from the receiver" {
+    let l = test_link(1_000)
+    l.handle_srtla_ack_global()
+    assert l.window == 20_001
+    l.window = 60_000
+    l.handle_srtla_ack_global()
+    assert l.window == 60_000
+    l.window = 5
+    l.last_received = .None
+    l.handle_srtla_ack_global()
+    assert l.window == 5
+}
+
+test "an ACK on another link settles the packet and proves nothing here" {
+    provide { std.Log.Null } {
+        let l = link_carrying([10])
+        l.last_ack_or_rtt_sample_ms = 500
+        l.probe_log.insert(42, Probe { sent_ms: 1_000, ambiguous: false })
+        assert !l.handle_srtla_ack_foreign(99) && l.in_flight_packets == 1
+        assert l.handle_srtla_ack_foreign(10) && l.in_flight_packets == 0
+        assert !l.handle_srtla_ack_foreign(42) && l.probe_log.contains(42)
+        assert l.last_ack_or_rtt_sample_ms == 500 && !l.rtt.kalman_rtt.initialized
+        assert l.handle_srtla_ack_specific(42, false, 1_040)
+        assert l.last_ack_or_rtt_sample_ms == 1_040
+    }
+}
+
+test "a loss report for a stranger changes nothing" {
+    provide { std.Log.Null } {
+        let l = link_carrying([100])
+        assert !l.handle_nak(999, false, 1_010) && !l.handle_nak(999, true, 1_010)
+        assert l.congestion.nak_count == 0 && l.window == 20_000 && l.in_flight_packets == 1
+    }
+}
+
+test "classic mode charges every loss at once" {
+    provide { std.Log.Null } {
+        let first = link_carrying([10])
+        let resend = link_with_resend()
+        assert first.handle_nak(10, true, 1_040) && resend.handle_nak(30, true, 1_040)
+        for l in [move first, move resend] {
+            assert l.congestion.nak_count == 1 && l.window == 19_900
+            assert l.in_flight_packets == 0 && l.pending_naks.is_empty()
+        }
+    }
+}
+
+test "enhanced mode never charges a resend" {
+    provide { std.Log.Null } {
+        let l = link_with_resend()
+        assert l.handle_nak(30, false, 1_020)
+        assert l.in_flight_packets == 0 && l.congestion.nak_count == 0 && l.window == 20_000
+        assert l.pending_naks.is_empty()
+    }
+}
+
+test "enhanced mode sets a first loss aside and charges it after a second" {
+    provide { std.Log.Null } {
+        let l = link_carrying([10])
+        assert l.handle_nak(10, false, 1_040)
+        assert l.in_flight_packets == 0 && l.congestion.nak_count == 0 && l.window == 20_000
+        l.expire_pending_naks(2_039)
+        assert l.congestion.nak_count == 0 && l.pending_naks.contains(10)
+        l.expire_pending_naks(2_040)
+        assert l.congestion.nak_count == 1 && l.window == 19_900 && l.pending_naks.is_empty()
+        assert l.congestion.last_nak_time_ms == 1_040
+    }
+}
+
+test "a late ACK shows a reported loss was only overtaken" {
+    provide { std.Log.Null } {
+        let l = link_carrying([10])
+        assert l.handle_nak(10, false, 1_040) && l.handle_srtla_ack_specific(10, false, 1_045)
+        assert l.pending_naks.is_empty() && l.congestion.nak_count == 0 && l.window == 20_000
+        assert l.last_ack_or_rtt_sample_ms == 1_045 && l.rtt.estimated_rtt_ms == 45.0
+    }
+}
+
+test "a late ACK after a resend settles both and times neither" {
+    provide { std.Log.Null } {
+        let l = link_carrying([10])
+        assert l.handle_nak(10, false, 1_040)
+        l.register_packet(10, 1_050)
+        assert l.handle_srtla_ack_specific(10, false, 1_060)
+        assert l.in_flight_packets == 0 && l.pending_naks.is_empty() && !l.rtt.kalman_rtt.initialized
+    }
+}
+
+test "an ACK for a later packet proves the loss and one for an earlier packet does not" {
+    provide { std.Log.Null } {
+        let l = link_carrying([9, 10, 11])
+        assert l.handle_nak(10, false, 1_040)
+        assert l.handle_srtla_ack_specific(9, false, 1_045)
+        assert l.congestion.nak_count == 0 && l.pending_naks.contains(10)
+        assert l.handle_srtla_ack_specific(11, false, 1_050)
+        assert l.congestion.nak_count == 1 && l.window == 19_900 && l.pending_naks.is_empty()
+    }
+}
+
+test "losses across the wrap are charged in sequence order" {
+    provide { std.Log.Null } {
+        let l = link_carrying(ACROSS_WRAP)
+        for loss in [(1i32, 1_040u64), (0x7fff_fffe, 1_010), (0, 1_030), (0x7fff_ffff, 1_020)] {
+            assert l.handle_nak(loss.0, false, loss.1)
+        }
+        assert l.handle_srtla_ack_specific(2, false, 1_050)
+        assert l.pending_naks.is_empty() && l.congestion.nak_count == 4
+        assert l.congestion.last_nak_time_ms == 1_040 && l.congestion.nak_burst_start_time_ms == 1_010
+    }
+}
+
+test "arrivals count for the link they came in on, whatever its log holds" {
+    let links = test_links(2, 1_000)
+    links[1].note_srtla_ack_arrival(3, 1_100)
+    links[1].note_srtla_ack_arrival(2, 1_200)
+    assert links[1].srtla_ack_entries_total == 5 && links[1].last_ack_or_rtt_sample_ms == 1_200
+    assert links[1].last_srtla_ack_age_ms(1_250) == Option.Some(50)
+    assert links[0].srtla_ack_entries_total == 0 && links[0].last_srtla_ack_age_ms(1_250) is .None
+    assert links[0].srtla_ack_epoch != links[1].srtla_ack_epoch
+}
+
+test "arrivals do not count before registration or without entries" {
+    let l = test_link(1_000)
+    l.note_srtla_ack_arrival(0, 1_100)
+    l.connected = false
+    l.note_srtla_ack_arrival(3, 1_100)
+    assert l.srtla_ack_entries_total == 0 && l.last_srtla_ack_ms == 0 && l.last_ack_or_rtt_sample_ms == 0
+}

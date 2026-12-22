@@ -1,0 +1,149 @@
+/// Reads the file that lists the uplinks, one `<ip>[ <weight>]` per line.
+namespace bond
+
+priv const UPLINK_LIST_LOG: str = "srtla_send::sender::reload"
+
+/// One local address to send from. A link with a higher weight gets a larger share of the traffic.
+@derive(Copy, Eq, Show)
+pub struct UplinkEntry {
+    pub ip: std.sys.IpAddr
+    pub weight: u8
+}
+
+pub struct UplinkList {
+    /// Never empty.
+    pub entries: Vec<UplinkEntry>
+    /// The first line, counted from 1, that was skipped because it is not a valid entry.
+    pub first_invalid_line: Option<u64>
+}
+
+/// Why a list cannot be used. A reload that is refused keeps the current links: tearing them all
+/// down over a bad edit would end the stream.
+@derive(Copy, Eq, Show)
+pub enum ReloadRefusal {
+    /// The file could not be read. Only the caller, which does the reading, can tell.
+    NotFound
+    /// Every line is blank.
+    Empty
+    NoValidIps { first_invalid_line: u64 }
+}
+
+/// How the refusal reads in a log line.
+pub fn ReloadRefusal.text(r: ReloadRefusal) -> str {
+    match r {
+        .NotFound => "NotFound"
+        .Empty => "Empty"
+        .NoValidIps { first_invalid_line } => "NoValidIps { first_invalid_line: $first_invalid_line }"
+    }
+}
+
+/// Parses the text of the file. Blank lines are ignored and invalid ones are skipped.
+///
+/// Weights are shifted so that the lowest is 1, because only the differences matter: a file that
+/// says 5 and 5 means the same as one that says nothing.
+pub fn parse_uplink_list(text: str) -> UplinkList needs { std.Log } fails { ReloadRefusal } {
+    let entries: Vec<UplinkEntry> = []
+    let first_invalid_line: Option<u64> = .None
+    let line_no: u64 = 0
+    for line in text.lines_views() {
+        line_no += 1
+        let fields = uplink_fields(line)
+        if fields.is_empty() { continue }
+        if parse_uplink_entry(fields, line_no) is .Some(entry) {
+            entries.push(entry)
+        } else if first_invalid_line is .None {
+            first_invalid_line = .Some(line_no)
+        }
+    }
+    if entries.is_empty() {
+        let .Some(line) = first_invalid_line else { fail .Empty }
+        fail .NoValidIps { first_invalid_line: line }
+    }
+    let weights = [entry.weight for entry in entries]
+    normalise_link_weights(mut weights)
+    for i in 0..entries.len() { entries[i].weight = weights[i] }
+    UplinkList { entries, first_invalid_line }
+}
+
+/// One entry, or `.None` when the address is invalid or there are more than two fields. A bad weight
+/// only costs the line its weight.
+priv fn parse_uplink_entry(fields: Vec<str>, line_no: u64) -> Option<UplinkEntry> needs { std.Log } {
+    let ip = try { std.sys.IpAddr.parse(fields[0])? } catch { std.Malformed { .. } => return .None }
+    let weight = if fields.len() > 1 { parse_link_weight(fields[1], ip, line_no) } else { LINK_WEIGHT_MIN }
+    if fields.len() > 2 { return .None }
+    .Some(UplinkEntry { ip, weight })
+}
+
+priv fn parse_link_weight(field: str, ip: std.sys.IpAddr, line_no: u64) -> u8 needs { std.Log } {
+    let weight = std.num.parse_u64(field) ?? 0
+    if weight == 0 {
+        std.Log.log(
+            .Warn
+            UPLINK_LIST_LOG
+            "ips file line $line_no: weight ${quote_weight(field)} for $ip is not an integer $LINK_WEIGHT_MIN..$LINK_WEIGHT_MAX; using $LINK_WEIGHT_MIN"
+            []
+        )
+        return LINK_WEIGHT_MIN
+    }
+    if weight > LINK_WEIGHT_MAX.to_u64() {
+        std.Log.log(
+            .Warn
+            UPLINK_LIST_LOG
+            "ips file line $line_no: weight $weight for $ip is above $LINK_WEIGHT_MAX; clamping to $LINK_WEIGHT_MAX"
+            []
+        )
+        return LINK_WEIGHT_MAX
+    }
+    weight.to_u8()
+}
+
+/// Splits a line at whitespace, including the no-break spaces that text copied from a web page holds.
+priv fn uplink_fields(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let field = ""
+    for c in line.chars() {
+        if !is_unicode_space(c) {
+            field.push_scalar(c)
+        } else if !field.is_empty() {
+            fields.push(std.mem.take(mut field))
+        }
+    }
+    if !field.is_empty() { fields.push(move field) }
+    fields
+}
+
+priv fn is_unicode_space(c: u32) -> bool {
+    c == 0x20 || c >= 0x09 && c <= 0x0d || c == 0x85 || c == 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `field` in quotes, with quotes, backslashes and control characters escaped.
+priv fn quote_weight(field: str) -> str {
+    let quoted = "\""
+    for c in field.chars() {
+        if c == 0 {
+            quoted.push("\\0")
+        } else if c < 0x20 || c >= 0x7f && c < 0xa0 {
+            quoted.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}")
+        } else {
+            if c == '"' || c == '\\' { quoted.push("\\") }
+            quoted.push_scalar(c)
+        }
+    }
+    quoted.push("\"")
+    quoted
+}
+
+/// The weight of `ip`, or 1 when the list does not name it. The first entry counts if it is listed
+/// twice.
+pub fn weight_for(entries: [UplinkEntry], ip: std.sys.IpAddr) -> u8 {
+    for entry in entries {
+        if entry.ip == ip { return entry.weight }
+    }
+    LINK_WEIGHT_MIN
+}
+
+/// The entries as a log line shows them: `192.168.0.15 (weight 10), 192.168.0.2 (weight 1)`.
+pub fn describe_weights(entries: [UplinkEntry]) -> str {
+    std.text.join(["${entry.ip} (weight ${weight_for(entries, entry.ip)})" for entry in entries], ", ")
+}

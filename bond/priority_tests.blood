@@ -1,0 +1,79 @@
+namespace bond
+
+/// Three links that enhanced selection last gave these quality multipliers.
+fn links_with_quality(quality: [f64]) -> Vec<Link> {
+    let links = test_links(quality.len(), 1_000_000)
+    for i in 0..quality.len() { links[i].quality_cache.multiplier = quality[i] }
+    links
+}
+
+test "a window stays critical until just before its deadline" {
+    let w = CriticalWindow {}
+    assert !w.is_critical_now(100)
+    w.extend_to(500)
+    assert w.is_critical_now(100) && w.is_critical_now(499)
+    assert !w.is_critical_now(500) && !w.is_critical_now(501)
+}
+
+test "a deadline only moves forward" {
+    let w = CriticalWindow {}
+    w.extend_to(200)
+    w.extend_to(100)
+    w.extend_to(300)
+    assert w.is_critical_now(299) && !w.is_critical_now(300)
+    assert w.windows_received == 3
+}
+
+test "a window is opened as asked up to the longest allowed" {
+    let w = CriticalWindow {}
+    assert !w.open_window(10_000, 50)
+    assert w.is_critical_now(10_049) && !w.is_critical_now(10_050)
+    assert w.clamped_windows == 0 && w.windows_received == 1
+
+    let long = CriticalWindow {}
+    assert long.open_window(10_000, u32.MAX.to_u64())
+    assert long.is_critical_now(10_000 + MAX_WINDOW_MS - 1) && !long.is_critical_now(10_000 + MAX_WINDOW_MS)
+    assert long.clamped_windows == 1
+}
+
+test "the usable link with the best quality is picked" {
+    let links = links_with_quality([0.8, 1.1, 0.95])
+    assert select_best_quality_idx(links, 1_000_000) == .Some(1)
+    links[1].connected = false
+    assert select_best_quality_idx(links, 1_000_000) == .Some(2)
+    assert select_best_quality_idx([], 0) is .None
+}
+
+test "links of equal quality leave the choice to the scheduler" {
+    assert select_best_quality_idx(test_links(3, 1_000_000), 1_000_000) is .None
+    assert select_best_quality_idx(links_with_quality([0.9, 0.9]), 1_000_000) is .None
+    assert select_best_quality_idx(links_with_quality([0.9, 1.1]), 1_000_000) == .Some(1)
+}
+
+test "frozen quality is ignored while selection does not score it" {
+    let links = links_with_quality([0.6, 1.1])
+    assert select_best_quality_idx(links, 1_000_000) == .Some(1)
+    let on = Settings {}
+    let classic = Settings { mode: .Classic }
+    let unscored = Settings { quality_enabled: false }
+    assert select_best_path_override_idx(links, 1_000_000, on.scores_quality()) == .Some(1)
+    assert select_best_path_override_idx(links, 1_000_000, classic.scores_quality()) is .None
+    assert select_best_path_override_idx(links, 1_000_000, unscored.scores_quality()) is .None
+}
+
+test "a link that is held out loses to one that carries, however good it looks" {
+    let links = links_with_quality([1.0, 1.0, 0.4])
+    links[0].stall_gated = true
+    links[1].quality_excluded = true
+    assert select_best_quality_idx(links, 1_000_000) == .Some(2)
+    links[2].quality_excluded = true
+    assert select_best_quality_idx(links, 1_000_000) is .None
+}
+
+test "a link over its in-flight cap is skipped" {
+    let links = links_with_quality([0.6, 1.1])
+    links[1].cc_target_bps = 1_000_000
+    links[1].in_flight_packets = 100
+    assert in_flight_cap_exceeded(links[1]) && !in_flight_cap_exceeded(links[0])
+    assert select_best_quality_idx(links, 1_000_000) == .Some(0)
+}

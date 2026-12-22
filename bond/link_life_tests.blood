@@ -1,0 +1,216 @@
+namespace bond
+
+test "a keepalive reports the link" {
+    let l = test_link(1_000_000)
+    l.conn_id = 0x1_0000_0002
+    l.window = 15_000
+    l.in_flight_packets = 3
+    l.congestion.nak_count = 4
+    l.bitrate.current_bitrate_bps = 1_000_004.0
+    l.rtt.update_estimate(42, 1_000_000)
+    let packet = l.keepalive_packet(1_000_000)
+    assert packet.len() == 38 && wire.keepalive_timestamp(packet) == Option.Some(1_000_000)
+    let want = wire.LinkReport {
+        conn_id: 2,
+        window: 15_000,
+        in_flight: 3,
+        rtt_ms: 42,
+        nak_count: 4,
+        bytes_per_sec: 125_000,
+    }
+    assert wire.keepalive_report(packet) == Option.Some(want)
+    assert l.last_keepalive_sent == Option.Some(1_000_000) && !l.rtt.waiting_for_keepalive_response
+}
+
+test "a keepalive is due every second with half a tick of slack" {
+    let l = test_link(1_000_000)
+    assert l.needs_keepalive(1_000_000)
+    l.last_keepalive_sent = .Some(1_000_000)
+    assert !l.needs_keepalive(1_000_000) && !l.needs_keepalive(1_000_499)
+    assert l.needs_keepalive(1_000_500) && l.needs_keepalive(1_000_997)
+    l.connected = false
+    assert !l.needs_keepalive(1_009_000)
+}
+
+test "an echo is proof whether or not it was timed" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000_000)
+        l.rtt.last_rtt_measurement_ms = 1_000_000
+        let echo = l.keepalive_packet(1_000_000)
+        assert !l.rtt.waiting_for_keepalive_response
+        l.handle_keepalive_echo(echo, 1_000_020)
+        assert l.last_ack_or_rtt_sample_ms == 1_000_020
+        l.last_ack_or_rtt_sample_ms = 0
+        l.handle_keepalive_echo(b"\x90\x00", 1_000_040)
+        assert l.last_ack_or_rtt_sample_ms == 0
+    }
+}
+
+test "an echo within the millisecond is proof, one from the future or too old is not" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000_000)
+        l.handle_keepalive_echo(l.keepalive_packet(1_000_000), 1_000_000)
+        assert l.last_ack_or_rtt_sample_ms == 1_000_000 && !l.rtt.kalman_rtt.initialized
+        l.last_ack_or_rtt_sample_ms = 0
+        l.handle_keepalive_echo(l.keepalive_packet(1_005_000), 1_000_000)
+        l.handle_keepalive_echo(l.keepalive_packet(1_000_000), 1_010_001)
+        assert l.last_ack_or_rtt_sample_ms == 0
+        l.handle_keepalive_echo(l.keepalive_packet(1_000_000), 1_010_000)
+        assert l.last_ack_or_rtt_sample_ms == 1_010_000
+    }
+}
+
+test "two timed echoes end warming, and so do five seconds" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000_000)
+        l.on_registered(1_000_000)
+        assert l.phase == Phase.Warming { rtt_probes: 0, entered_ms: 1_000_000 } && l.is_schedulable()
+        l.handle_keepalive_echo(l.keepalive_packet(1_000_000), 1_000_040)
+        assert l.phase == Phase.Warming { rtt_probes: 1, entered_ms: 1_000_000 }
+        l.record_rtt_probe()
+        assert l.phase == Phase.Live
+        l.on_registered(1_000_000)
+        l.update_phase(1_004_999)
+        assert l.phase is .Warming
+        l.update_phase(1_005_000)
+        assert l.phase == Phase.Live
+    }
+}
+
+test "one bad signal degrades a link and both must clear" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000)
+        l.quality_cache.multiplier = 0.4
+        l.congestion.nak_burst_count = 4
+        l.update_phase(1_000)
+        assert l.phase == Phase.Live
+        l.congestion.nak_burst_count = 5
+        l.update_phase(1_000)
+        assert l.phase == Phase.Degraded
+        l.quality_cache.multiplier = 0.5
+        l.update_phase(1_000)
+        assert l.phase == Phase.Degraded
+        l.congestion.nak_burst_count = 0
+        l.loss_degraded = true
+        l.update_phase(1_000)
+        assert l.phase == Phase.Degraded
+        l.loss_degraded = false
+        l.update_phase(1_000)
+        assert l.phase == Phase.Live
+        l.loss_degraded = true
+        l.update_phase(1_000)
+        assert l.phase == Phase.Degraded
+    }
+}
+
+test "upkeep sends a keepalive when due, recovers the window and picks the batch size" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000_000)
+        l.window = 5_000
+        l.bitrate.update_on_send(2_000_000)
+        assert l.housekeeping_tick(false, 1_002_000) is .Some(_)
+        assert l.window == 5_060 && l.bitrate.current_bitrate_bps == 8_000_000.0
+        assert l.batch.regime() == Regime.HighLoad
+        assert l.housekeeping_tick(true, 1_002_100) is .None
+        assert l.window == 5_060
+        let _ = l.housekeeping_tick(true, 1_004_000)
+        assert l.window == 5_060 && l.batch.regime() == Regime.LowActivity
+    }
+}
+
+test "a registered link times out after its own timeout" {
+    let l = test_link(1_000_000)
+    assert !l.is_timed_out(1_004_999) && l.is_timed_out(1_005_000)
+    l.conn_timeout_ms = 2_000
+    assert l.is_timed_out(1_002_000)
+    l.last_received = .None
+    assert !l.is_timed_out(1_009_000)
+    l.connected = false
+    assert l.is_timed_out(1_000_000)
+}
+
+test "registration drops what was sent before it" {
+    provide { std.Log.Null } {
+        let l = Link.new(1, "a", .V4(std.sys.Ipv4Addr.LOCALHOST), 1_000, 1)
+        l.register_packet(5, 1_000)
+        l.probe_log.insert(6, Probe { sent_ms: 1_000, ambiguous: false })
+        assert l.handle_nak(5, true, 1_010)
+        l.register_packet(7, 1_000)
+        let _ = l.queue_data_packet(b"x", .Some(8), 1_000)
+        l.unproven_sends = 9
+        l.quality_cache.multiplier = 0.1
+        l.on_registered(2_000)
+        assert l.connected && l.last_received == Option.Some(2_000) && l.reconnection.connection_established_ms == 2_000
+        assert l.in_flight_packets == 0 && l.packet_log.is_empty() && l.probe_log.is_empty() && !l.has_batch_work()
+        assert l.congestion.nak_count == 0 && l.unproven_sends == 0 && l.quality_cache.multiplier == 1.0
+        assert l.window == 19_900
+        l.on_registration_error()
+        assert !l.connected && l.last_received is .None
+    }
+}
+
+test "recovery takes a link out of use and keeps its history" {
+    let l = test_link(1_000_000)
+    l.window = 5_000
+    l.register_packet(1, 1_000_000)
+    let _ = l.queue_data_packet(b"x", .Some(2), 1_000_000)
+    l.congestion.nak_count = 3
+    l.rtt.update_estimate(50, 1_000_000)
+    l.stall_latched_since_ms = 5
+    l.stall_gate_events = 2
+    l.sole_carrier_excluded = true
+    l.arm_rejoin_ramp(1_000_000, 2_000, false)
+    l.mark_for_recovery()
+    assert !l.connected && l.is_timed_out(1_000_000) && l.get_score() == -1 && l.phase == Phase.Registering
+    assert l.window == 20_000 && l.in_flight_packets == 0 && !l.has_batch_work()
+    assert l.congestion.nak_count == 3 && l.get_smooth_rtt_ms() == 50.0
+    assert !l.stall_latched() && l.stall_gate_events == 2 && !l.sole_carrier_excluded && !l.is_rejoin_ramping(1_000_001)
+}
+
+test "traffic does not rescue a link that waits to register again" {
+    let l = test_link(1_000_000)
+    l.note_packet_received(1_001_500)
+    assert l.last_received == Option.Some(1_001_500)
+    l.mark_for_recovery()
+    l.note_packet_received(1_001_600)
+    assert l.last_received is .None && l.is_timed_out(1_001_600)
+
+    let fresh = Link.new(1, "a", .V4(std.sys.Ipv4Addr.LOCALHOST), 1_000, 1)
+    fresh.note_packet_received(1_100)
+    assert fresh.last_received == Option.Some(1_100)
+}
+
+test "a new socket starts over but keeps totals and the retry count" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000_000)
+        l.note_srtla_ack_arrival(10, 1_000_000)
+        l.congestion.nak_count = 3
+        l.congestion.nak_burst_count = 3
+        l.rtt.update_estimate(50, 1_000_000)
+        l.bitrate.update_on_send(1_000)
+        for i in 0..3u64 { l.reconnection.record_attempt("test", 1_000_000 + i) }
+        l.reset_for_reconnect(1_000_003, 77)
+        assert l.srtla_ack_epoch == 77 && l.last_srtla_ack_age_ms(1_000_004) is .None && l.srtla_ack_entries_total == 10
+        assert l.congestion.nak_count == 0 && l.congestion.nak_burst_count == 0 && l.get_smooth_rtt_ms() == 0.0
+        assert l.bitrate.bytes_sent_total == 0 && l.bitrate.last_rate_update_ms == 1_000_003
+        assert l.reconnection.reconnect_failure_count == 3 && l.reconnection.last_reconnect_attempt_ms == 1_000_003
+        assert l.is_timed_out(1_000_003)
+    }
+}
+
+test "attempts are recorded when they are due" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000_000)
+        assert l.try_begin_reconnect(1_010_000) && !l.try_begin_reconnect(1_010_000)
+        assert l.reconnection.reconnect_failure_count == 1 && !l.try_begin_probe(1_011_000)
+        for i in 1..4u64 { assert l.try_begin_reconnect(1_010_000 + i * 1_000) }
+        assert l.try_begin_probe(1_014_000) && !l.try_begin_probe(1_014_100)
+    }
+}
+
+test "a round-trip probe restarts the startup grace" {
+    let l = Link.new(1, "a", .V4(std.sys.Ipv4Addr.LOCALHOST), 1_000, 1)
+    let id: [u8; 256] = [0xab; 256]
+    assert l.probe_reg2_packet(id, 9_000) == wire.reg2(id)
+    assert !l.is_timed_out(13_999) && l.is_timed_out(14_000)
+}

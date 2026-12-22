@@ -1,0 +1,18 @@
+namespace srtla_send
+
+test "the version line names the commit when there is one" {
+    let build = BuildInfo { version: "3.2.0", branch: "main", commit: "abc1234" }
+    assert build.line() == "3.2.0 (main@abc1234) [srtla_send]"
+    build.dirty = "-dirty"
+    assert build.line() == "3.2.0 (main@abc1234-dirty) [srtla_send]"
+    build.branch = ""
+    assert build.line() == "3.2.0 (abc1234-dirty) [srtla_send]"
+}
+
+test "the version line says nothing about a build it knows nothing about" {
+    assert BuildInfo { version: "3.2.0" }.line() == "3.2.0 [srtla_send]"
+    assert BuildInfo { version: "3.2.0", branch: "main" }.line() == "3.2.0 [srtla_send]"
+    let line = version_line()
+    assert line.starts_with(BUILD_VERSION) && line.ends_with("[srtla_send]")
+    assert !line.contains("unknown") && !line.contains("()")
+}

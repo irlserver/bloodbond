@@ -1,0 +1,106 @@
+/// SRTLA control packets: registration, per-link acknowledgements and keepalives.
+namespace wire
+
+/// Asks a receiver to open a bond under `id`.
+pub fn reg1(id: [u8; 256]) -> Vec<u8> {
+    registration(SRTLA_REG1, id)
+}
+
+/// Adds the link it is sent on to the bond `id`.
+pub fn reg2(id: [u8; 256]) -> Vec<u8> {
+    registration(SRTLA_REG2, id)
+}
+
+priv fn registration(kind: u16, id: [u8; 256]) -> Vec<u8> {
+    let packet = Vec.with_capacity<u8>(REG1_LEN)
+    packet.push_u16_be(kind)
+    packet.push_bytes(id)
+    packet
+}
+
+pub fn is_reg1(packet: [u8]) -> bool {
+    packet.len() == REG1_LEN && packet_type(packet) == Option.Some(SRTLA_REG1)
+}
+
+pub fn is_reg2(packet: [u8]) -> bool {
+    packet.len() == REG2_LEN && packet_type(packet) == Option.Some(SRTLA_REG2)
+}
+
+pub fn is_reg3(packet: [u8]) -> bool {
+    packet.len() == REG3_LEN && packet_type(packet) == Option.Some(SRTLA_REG3)
+}
+
+/// An SRTLA ACK for `acks`. A sender only reads these, and the tests' receiver writes them.
+pub fn srtla_ack(acks: [u32]) -> Vec<u8> {
+    let packet = Vec.with_capacity<u8>(4 + acks.len() * 4)
+    packet.push_u16_be(SRTLA_ACK)
+    packet.push_u16_be(0)
+    for ack in acks { packet.push_u32_be(ack) }
+    packet
+}
+
+/// The sequence numbers an SRTLA ACK lists, which start at byte 4.
+pub fn parse_srtla_ack(packet: [u8]) -> Vec<u32> {
+    let acks: Vec<u32> = []
+    if packet_type(packet) != Option.Some(SRTLA_ACK) { return acks }
+    let at: u64 = 4
+    while be32(packet, at) is .Some(ack) {
+        acks.push(ack)
+        at += 4
+    }
+    acks
+}
+
+/// What one link tells the receiver about itself.
+@derive(Copy, Eq, Show)
+pub struct LinkReport {
+    pub conn_id: u32
+    pub window: i32
+    pub in_flight: i32
+    pub rtt_ms: u32
+    pub nak_count: u32
+    pub bytes_per_sec: u32
+}
+
+/// A keepalive stamped `now_ms`. The receiver sends it back unchanged, which times the round trip.
+pub fn keepalive(now_ms: u64) -> Vec<u8> {
+    let packet = Vec.with_capacity<u8>(KEEPALIVE_EXT_LEN)
+    packet.push_u16_be(SRTLA_KEEPALIVE)
+    packet.push_u64_be(now_ms)
+    packet
+}
+
+/// A keepalive followed by `report`. Receivers that predate the report ignore everything after the
+/// timestamp.
+pub fn keepalive_ext(report: LinkReport, now_ms: u64) -> Vec<u8> {
+    let packet = keepalive(now_ms)
+    packet.push_u16_be(KEEPALIVE_EXT_MAGIC)
+    packet.push_u16_be(KEEPALIVE_EXT_VERSION)
+    packet.push_u32_be(report.conn_id)
+    packet.push_u32_be(report.window.cast_unsigned())
+    packet.push_u32_be(report.in_flight.cast_unsigned())
+    packet.push_u32_be(report.rtt_ms)
+    packet.push_u32_be(report.nak_count)
+    packet.push_u32_be(report.bytes_per_sec)
+    packet
+}
+
+/// The timestamp a keepalive carries.
+pub fn keepalive_timestamp(packet: [u8]) -> Option<u64> {
+    if packet_type(packet) != Option.Some(SRTLA_KEEPALIVE) || packet.len() < KEEPALIVE_LEN { return .None }
+    .Some(be32(packet, 2)?.to_u64() << 32 | be32(packet, 6)?.to_u64())
+}
+
+/// The link report of an extended keepalive.
+pub fn keepalive_report(packet: [u8]) -> Option<LinkReport> {
+    if packet_type(packet) != Option.Some(SRTLA_KEEPALIVE) || packet.len() < KEEPALIVE_EXT_LEN { return .None }
+    if be16(packet, 10)? != KEEPALIVE_EXT_MAGIC || be16(packet, 12)? != KEEPALIVE_EXT_VERSION { return .None }
+    .Some(LinkReport {
+        conn_id: be32(packet, 14)?
+        window: be32(packet, 18)?.cast_signed()
+        in_flight: be32(packet, 22)?.cast_signed()
+        rtt_ms: be32(packet, 26)?
+        nak_count: be32(packet, 30)?
+        bytes_per_sec: be32(packet, 34)?
+    })
+}

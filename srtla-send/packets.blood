@@ -1,0 +1,104 @@
+/// Carries packets between the encoder and the links.
+namespace srtla_send
+
+/// What the program knows about the encoder on the local port.
+pub struct Encoder {
+    pub pin: bond.ClientPin
+    dedup: bond.ClientDedup
+    no_link: bond.NoLinkLog
+    session_isn: Option<u32> = .None
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder { pin: bond.ClientPin.new(), dedup: bond.ClientDedup.new(), no_link: bond.NoLinkLog.new() }
+}
+
+/// Handles one packet that arrived on the local port.
+pub fn Encoder.packet_in(
+    mut e: Encoder,
+    mut u: Uplinks,
+    packet: [u8],
+    src: std.sys.SocketAddr,
+    settings: bond.Settings,
+    keyframe: bond.CriticalWindow,
+    now_ms: u64,
+) needs { UplinkIo } {
+    if packet.is_empty() { return }
+    let session = wire.parse_session_start(packet)
+    if !e.admit(src, session is .Some, now_ms) { return }
+    if session is .Some(isn) { bond.note_srt_session_start(isn, mut u.links, mut e.session_isn) }
+
+    let seq = wire.data_sequence(packet)
+    if !u.registration.has_connected {
+        let chosen = bond.select_pre_registration_link(u.links, u.last_selected, now_ms)
+        if chosen is .Some(to) { u.forward(to, packet, seq, now_ms) }
+        return
+    }
+    let must_land = seq is .Some && (keyframe.is_critical_now(now_ms) || wire.is_retransmit(packet))
+    let .Some(to) = bond.choose_link(mut u.links, u.last_selected, now_ms, settings, must_land) else {
+        if e.no_link.on_dropped(now_ms) is .Some(event) { event.log(src) }
+        return
+    }
+    if e.no_link.on_forwarded(now_ms) is .Some(event) { event.log(src) }
+    u.forward(to, packet, seq, now_ms)
+    if seq is .Some(s) { u.send_probes(to, packet, s, now_ms) }
+}
+
+/// Whether a packet comes from the encoder the return traffic goes to. Anything on the network can
+/// reach the port, and following a stray packet would send the encoder's ACKs elsewhere.
+priv fn Encoder.admit(mut e: Encoder, src: std.sys.SocketAddr, starts_session: bool, now_ms: u64) -> bool needs { std.Log } {
+    let previous = e.pin.addr()
+    let pinned = if previous is .Some(a) { "Some($a)" } else { "None" }
+    match e.pin.admit(src, starts_session, now_ms) {
+        .Accept { repinned } => {
+            if repinned {
+                std.Log.log(
+                    .Info
+                    PACKET_LOG
+                    "SRT client opened a new session from a new source; following it"
+                    [.Str("previous", pinned), .Str("new", src.text())]
+                )
+            }
+            true
+        }
+        .Drop => {
+            if e.pin.should_log_drop(now_ms) is .Some(dropped) {
+                std.Log.log(
+                    .Warn
+                    PACKET_LOG
+                    "dropping SRT packets from a source other than the pinned client"
+                    [.Str("pinned", pinned), .Str("src", src.text()), .Uint("dropped", dropped)]
+                )
+            }
+            false
+        }
+    }
+}
+
+/// Handles one packet the receiver sent to link `i`.
+pub fn Encoder.packet_back(
+    mut e: Encoder,
+    mut u: Uplinks,
+    listener: EncoderListener,
+    i: u64,
+    packet: [u8],
+    mut settings: bond.Settings,
+    now_ms: u64,
+) needs { UplinkIo } {
+    if packet.is_empty() { return }
+    let client = e.pin.addr()
+    let incoming = bond.receive(mut u.links[i], mut u.registration, mut e.dedup, packet, client is .Some, now_ms)
+    if incoming.reg1_send is .Some(reg1) {
+        try { u.sockets[i].send(reg1, now_ms)? } catch {
+            f => std.Log.log(.Warn, PACKET_LOG, "${u.links[i].label}: failed to send immediate REG1: ${f.text()}")
+        }
+    }
+    // Every link is judged against the receiver's buffer, so its depth goes into the settings.
+    if incoming.negotiated_latency_ms is .Some(ms) && settings.negotiated_latency_ms != ms.to_u32() {
+        settings.negotiated_latency_ms = ms.to_u32()
+        std.Log.log(.Info, PACKET_LOG, "SRT delivery budget is now ${ms}ms (from the peer's handshake)")
+    }
+    // The encoder's copy goes out before the bookkeeping: its RTT estimate depends on it.
+    if incoming.forward_to_client && client is .Some(to) { let _ = try listener.send_to(packet, to) }
+    bond.apply_link_feedback(mut u.links, i, u.tracker, settings.mode.is_classic(), incoming, now_ms)
+}

@@ -1,0 +1,55 @@
+namespace bond
+
+const PIN_TEST_PORT: u16 = 4_000
+
+fn pin_encoder() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(PIN_TEST_PORT) }
+
+fn pin_stranger() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(PIN_TEST_PORT + 1) }
+
+/// A pin whose encoder was last heard at 10 seconds.
+fn pinned_to_encoder() -> ClientPin {
+    let p = ClientPin.new()
+    p.admit(pin_encoder(), false, 10_000)
+    p
+}
+
+test "the first source is adopted without a handshake" {
+    let p = ClientPin.new()
+    assert p.addr() is .None
+    assert p.admit(pin_encoder(), false, 10_000) == .Accept { repinned: false }
+    assert p.addr() == .Some(pin_encoder())
+}
+
+test "the encoder is accepted, new session or not" {
+    let p = pinned_to_encoder()
+    assert p.admit(pin_encoder(), false, 10_010) == .Accept { repinned: false }
+    assert p.admit(pin_encoder(), true, 10_020) == .Accept { repinned: false }
+}
+
+test "data from another source is dropped however long the encoder is silent" {
+    let p = pinned_to_encoder()
+    assert p.admit(pin_stranger(), false, 10_010) == .Drop
+    assert p.admit(pin_stranger(), false, 60_000) == .Drop
+    assert p.addr() == .Some(pin_encoder())
+}
+
+test "a new session from another source waits for a second of silence" {
+    let p = pinned_to_encoder()
+    p.admit(pin_encoder(), false, 10_500)
+    assert p.admit(pin_stranger(), true, 11_000) == .Drop
+    assert p.admit(pin_stranger(), true, 11_499) == .Drop
+    assert p.addr() == .Some(pin_encoder())
+    assert p.admit(pin_stranger(), true, 11_500) == .Accept { repinned: true }
+    assert p.addr() == .Some(pin_stranger())
+    assert p.admit(pin_encoder(), false, 11_510) == .Drop
+}
+
+test "drops are counted and logged at most every ten seconds" {
+    let p = pinned_to_encoder()
+    p.admit(pin_stranger(), false, 10_010)
+    assert p.should_log_drop(11_000) == .Some(1)
+    p.admit(pin_stranger(), false, 10_010)
+    assert p.should_log_drop(20_999) is .None
+    p.admit(pin_stranger(), false, 10_010)
+    assert p.should_log_drop(21_000) == .Some(3)
+}

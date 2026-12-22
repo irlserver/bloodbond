@@ -1,0 +1,50 @@
+namespace srtla_send
+
+test "the listener says where it listens, and warns when any interface may send to it" {
+    provide { NetLogged } {
+        EncoderListener.open(std.sys.SocketAddr.localhost(0))?.close()
+        assert NetLogLines.take_net_lines() == ["info srtla_send::sender: listening for SRT on 127.0.0.1:0"]
+        for (any, text) in [
+            (std.sys.SocketAddr.unspecified(0), "0.0.0.0:0"), (std.sys.SocketAddr.unspecified_v6(0), "[::]:0")
+        ] {
+            EncoderListener.open(any)?.close()
+            let advice = "use --listen-addr 127.0.0.1 for an encoder on this device"
+            assert NetLogLines.take_net_lines() == [
+                "info srtla_send::sender: listening for SRT on $text"
+                "info srtla_send::sender: the SRT listener accepts any interface; only the client pin guards it ($advice)"
+            ]
+        }
+    }
+}
+
+test "a listener on :: hears IPv4 encoders under their mapped address and can answer them" {
+    provide { NetLive } {
+        let l = EncoderListener.open(std.sys.SocketAddr.unspecified_v6(0))?
+        defer l.close()
+        for encoder in [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] {
+            let e = EncoderListener.open(encoder)?
+            defer e.close()
+            e.send_to([1], encoder.with_port(l.port()?))?
+            await_datagram(l.fd)?
+            let inbox = ReceiveBatch.new()
+            assert l.receive(mut inbox)? == 1
+            let from = inbox.source(0)
+            assert from.ip().text() == (if encoder.is_v4() { "::ffff:127.0.0.1" } else { "::1" })
+            l.send_to([2], from)?
+            await_datagram(e.fd)?
+            assert e.receive(mut inbox)? == 1 && inbox.packet(0) == [2]
+        }
+    }
+}
+
+test "a port someone else has is a failure to bind" {
+    provide { NetLive } {
+        let first = loopback_receiver()?
+        defer first.close()
+        let reasons = try {
+            EncoderListener.open(std.sys.SocketAddr.localhost(first.port()?))?.close()
+            Vec.new<str>()
+        } catch { why => why.reasons() }
+        assert reasons == ["bind local SRT UDP listener", os_error_text(std.os.EADDRINUSE)]
+    }
+}

@@ -1,0 +1,190 @@
+namespace oracle
+
+
+/// Every link has the same address: nothing here looks at it.
+priv fn address() -> std.sys.IpAddr {
+    try { std.sys.IpAddr.parse("10.0.0.1")? } catch { _ => .V4(std.sys.Ipv4Addr.LOCALHOST) }
+}
+
+priv fn hex_text(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    out
+}
+
+priv fn scenario(seed: u64) -> (Sim, u64) needs { std.Log } {
+    let rng = Rng { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
+    for _ in 0..8 { rng.next() }
+    let count = 2 + rng.below(3)
+    let links: Vec<bond.Link> = []
+    let paths: Vec<Path> = []
+    for i in 0..count {
+        let link = bond.Link.new(100 + i, "link$i", address(), START_MS, i + 1)
+        let weight = if rng.below(2) == 0 { 1 } else { (1 + rng.below(10)).to_u8() }
+        let _ = link.set_link_weight(weight)
+        link.on_registered(START_MS)
+        links.push(move link)
+        let dies = rng.below(3) == 0
+        let from = START_MS + 5000 + rng.below(20_000)
+        let to = from + 300 + rng.below(12_000)
+        paths.push(Path {
+            rtt: 10 + rng.below(if i % 2 == 0 { 120 } else { 900 })
+            loss: if rng.below(2) == 0 { 0 } else { rng.below(120) }
+            us_per_packet: 1_000_000 / (60 + rng.below(900))
+            dead_from: if dies { from } else { u64.MAX }
+            dead_to: if dies { to } else { 0 }
+            jitter: rng.below(30)
+        })
+    }
+    let budgets: [u32; 3] = [0, 500, 2000]
+    let settings = bond.Settings {
+        mode: if seed % 4 == 0 { .Classic } else { .Enhanced }
+        quality_enabled: seed % 7 != 3
+        stall_deselect: seed % 11 != 5
+        negotiated_latency_ms: budgets[seed % 3]
+    }
+    let packets_per_second = 100 + rng.below(1200)
+    let sim = Sim {
+        rng: move rng
+        links: move links
+        paths: move paths
+        ring: [[] for _ in 0..8192]
+        tracker: bond.SequenceTracker.new()
+        settings
+        counts: [0 for _ in 0..count]
+        acks: [[] for _ in 0..count]
+    }
+    (move sim, packets_per_second)
+}
+
+priv fn apply(mut s: Sim, mut receiver: Receiver, move event: Event, now: u64) needs { std.Log } {
+    let classic = s.settings.mode.is_classic()
+    match move event {
+        .Arrive { link, seq } => receiver.arrived(mut s, link, seq, now)
+        .SrtlaAck { link, seqs } => {
+            s.links[link].note_packet_received(now)
+            bond.apply_link_feedback(mut s.links, link, s.tracker, classic, bond.Incoming { srtla_ack_numbers: move seqs }, now)
+        }
+        .SrtAck { link, field } => {
+            s.links[link].note_packet_received(now)
+            bond.apply_link_feedback(mut s.links, link, s.tracker, classic, bond.Incoming { ack_numbers: [field] }, now)
+        }
+        .Nak { link, seq, first } => {
+            s.links[link].note_packet_received(now)
+            bond.apply_link_feedback(mut s.links, link, s.tracker, classic, bond.Incoming { nak_numbers: [seq] }, now)
+            if first { s.forward(seq, true, now) }
+        }
+        .Echo { link, data } => {
+            s.links[link].note_packet_received(now)
+            s.links[link].handle_keepalive_echo(data, now)
+        }
+        .Reg3 { link } => s.links[link].on_registered(now)
+    }
+}
+
+priv fn housekeeping(mut s: Sim, mut epoch: u64, now: u64) needs { std.Log, std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..s.links.len() {
+        let up = !s.paths[i].dead(now)
+        let rtt = s.paths[i].rtt
+        if s.links[i].is_timed_out(now) {
+            if s.links[i].try_begin_reconnect(now) {
+                epoch += 1
+                s.links[i].reset_for_reconnect(now, epoch)
+                s.tracker.remove_connection(s.links[i].conn_id)
+                if up { s.at(now + rtt, .Reg3 { link: i }) }
+                std.sys.Stdio.write_out("  reconnect $i\n")?
+            } else if s.links[i].try_begin_probe(now) {
+                if up { s.at(now + rtt, .Reg3 { link: i }) }
+                std.sys.Stdio.write_out("  probe $i\n")?
+            }
+            continue
+        }
+        if s.links[i].housekeeping_tick(s.settings.mode.is_classic(), now) is .Some(keepalive) {
+            std.sys.Stdio.write_out("  keepalive $i ${hex_text(keepalive[10..])}\n")?
+            if up { s.at(now + rtt, .Echo { link: i, data: keepalive }) }
+        }
+    }
+}
+
+priv fn age(ms: Option<u64>) -> i64 {
+    if ms is .Some(v) { v.to_i64() } else { -1 }
+}
+
+/// One line per millisecond, for finding the step at which two runs part.
+priv fn trace(s: Sim, step: u64, now: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "ms $step hash ${std.text.fmt_hex_u64(s.hash, 16)}"
+    for i in 0..s.links.len() {
+        let l = s.links[i]
+        let t = l.telemetry(now)
+        line.push(
+            " | $i n ${s.counts[i]} win ${l.window} fl ${l.in_flight_packets} log ${l.packet_log.len()} probes ${l.probe_log.len()} naks ${l.pending_naks.len()} rtt ${t.rtt_ms} q ${t.bytes_sent_total} m ${l.quality_cache.multiplier}",
+        )
+    }
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn run(seed: u64, seconds: u64, trace_from: u64) needs { std.Log, std.sys.Stdio } fails { std.sys.IoError } {
+    let (s, packets_per_second) = scenario(seed)
+    let count = s.links.len()
+    let classic = s.settings.mode.is_classic()
+    std.sys.Stdio.write_out(
+        "seed $seed links $count pps $packets_per_second classic $classic quality ${s.settings.quality_enabled}\n",
+    )?
+    let receiver = Receiver { first: if seed % 5 == 0 { 0x7fff_ffff - 3000 } else { 1000 } }
+    let weak = bond.WeakLinkFilter.new()
+    let cc = bond.LinkCcController.new()
+    let epoch = count
+    let owed: u64 = 0
+    let flush_at: u64 = 0
+    for step in 0..seconds * 1000 {
+        let now = START_MS + step
+        for event in move s.due(now) { apply(mut s, mut receiver, move event, now) }
+        owed += packets_per_second
+        while owed >= 1000 {
+            owed -= 1000
+            s.forward(receiver.expect(), false, now)
+        }
+        if step % 10 == 0 { receiver.tick(mut s, step, now) }
+        if flush_at == 0 && s.links.any({ l => l.needs_flush_timer() }) { flush_at = now + 15 }
+        if flush_at != 0 && now >= flush_at {
+            flush_at = 0
+            for i in 0..count {
+                if s.links[i].has_batch_work() { s.flush(i, now) }
+            }
+            for i in 0..count { s.links[i].expire_pending_naks(now) }
+        }
+        if step >= trace_from { trace(s, step, now)? }
+        if step % 1000 != 999 { continue }
+
+        housekeeping(mut s, mut epoch, now)?
+        let verdict = weak.classify(s.links, s.settings.negotiated_latency_ms)
+        let caps = cc.tick_all(s.links, now)
+        bond.apply_verdicts(mut s.links, verdict, caps)
+        std.sys.Stdio.write_out(
+            "t ${step + 1} hash ${std.text.fmt_hex_u64(s.hash, 16)} dropped ${s.dropped} probes ${s.probes} cum ${receiver.next_wanted} delay ${verdict.selected_delay_ms} ${verdict.estimated_max_delay_ms}\n",
+        )?
+        for i in 0..count {
+            let l = s.links[i]
+            let t = l.telemetry(now)
+            let .Some(k) = caps.get_view(l.conn_id) else { continue }
+            let share = "-"
+            for e in verdict.per_link {
+                if e.conn_id == l.conn_id { share = "${e.weak} ${e.reason.is_delay()} ${e.share_permille} ${e.threshold_permille}" }
+            }
+            std.sys.Stdio.write_out(
+                "  $i n ${s.counts[i]} win ${l.window} fl ${l.in_flight_packets} up ${l.connected} rtt ${t.rtt_ms} min ${t.rtt_min_ms} vel ${t.rtt_velocity} jit ${t.rtt_jitter_ms} stable ${t.rtt_stable} est ${t.estimated_rtt_ms} at ${t.last_rtt_measurement_ms} qb ${t.queue_building_suspected} nak ${t.nak_count} burst ${t.nak_burst_count} since ${age(t.time_since_last_nak_ms)} bps ${t.bitrate_bps} bytes ${t.bytes_sent_total} score ${t.base_score} regime ${t.batch_regime.name()} stall ${t.stall_latched} ${t.stall_gate_events} sil ${t.silence_pulls} sole ${t.sole_carrier} ${t.sole_carrier_excluded} ${t.sole_carrier_elections} q ${t.data_packets_queued_total} a ${t.srtla_ack_entries_total} age ${age(t.last_srtla_ack_age_ms)} w ${l.phase.weight()} cc ${k.state.name()} ${k.climb_mode.name()} ${k.target_bps} ${k.rtt_ewma_ms} ${k.rtt_var_ms} ${k.rtt_min_ms} ${k.loss_permille} ${k.loss_ewma} ${k.loss_degraded} weak $share\n",
+            )?
+        }
+    }
+}
+
+/// `oracle <first seed> <end seed> <seconds> [<first millisecond to trace>]`
+pub fn main() needs { std.Log, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = [std.num.parse_u64(a) catch { _ => 0 } for a in std.os.args()]
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: oracle <first seed> <end seed> <seconds> [<trace from ms>]")
+        return
+    }
+    let trace_from = if args.len() > 3 { args[3] } else { u64.MAX }
+    for seed in args[0]..args[1] { run(seed, args[2], trace_from)? }
+}

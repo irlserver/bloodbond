@@ -1,0 +1,133 @@
+/// Fixed packets checked byte for byte, then random bytes thrown at every parser.
+namespace wire
+
+test "registration packets carry the type and the whole id" {
+    let id: [u8; 256] = [0xab; 256]
+    let first = reg1(id)
+    let second = reg2(id)
+    assert first.len() == 258 && second.len() == 258
+    assert first[0..2] == b"\x92\x00" && second[0..2] == b"\x92\x01"
+    assert first[2] == 0xab && first[257] == 0xab
+    assert is_reg1(first) && !is_reg1(second)
+    assert is_reg2(second) && !is_reg2(first)
+    assert is_reg3(b"\x92\x02") && !is_reg3(b"\x92\x02\x00")
+}
+
+test "an SRTLA ACK list starts at byte 4" {
+    let packet = srtla_ack([1, 0x7fff_ffff])
+    assert packet == b"\x91\x00\x00\x00\x00\x00\x00\x01\x7f\xff\xff\xff"
+    assert parse_srtla_ack(packet) == [1, 0x7fff_ffff]
+    assert parse_srtla_ack(packet[..7]).is_empty()
+    assert parse_srtla_ack(packet[..11]) == [1]
+}
+
+test "an extended keepalive is 38 bytes and reads back" {
+    let report = LinkReport { conn_id: 0x01020304, window: 20_000, in_flight: -1, rtt_ms: 42, nak_count: 7, bytes_per_sec: 1_000_000 }
+    let packet = keepalive_ext(report, 0x0102030405060708)
+    assert packet.len() == 38
+    assert packet[0..14] == b"\x90\x00\x01\x02\x03\x04\x05\x06\x07\x08\xc0\x1f\x00\x01"
+    assert packet[22..26] == b"\xff\xff\xff\xff"
+    assert keepalive_timestamp(packet) == Option.Some(0x0102030405060708)
+    assert keepalive_report(packet) == Option.Some(report)
+    assert keepalive_report(packet[..37]) is .None
+    assert keepalive(5).len() == 10
+    assert keepalive_timestamp(keepalive(5)) == Option.Some(5)
+}
+
+/// Appends zero bytes until `packet` is `len` long.
+fn pad(mut packet: Vec<u8>, len: u64) {
+    while packet.len() < len { packet.push(0) }
+}
+
+fn nak(words: [u32]) -> Vec<u8> {
+    let packet: Vec<u8> = []
+    packet.push_u16_be(SRT_NAK)
+    pad(mut packet, 16)
+    for word in words { packet.push_u32_be(word) }
+    packet
+}
+
+test "a NAK expands singles and ranges after the full control header" {
+    assert parse_srt_nak(nak([100, 0x8000_00c8, 203, 300])) == [100, 200, 201, 202, 203, 300]
+    assert parse_srt_nak(nak([])).is_empty()
+}
+
+test "a NAK range with a bad end yields nothing and parsing goes on" {
+    assert parse_srt_nak(nak([0x8000_00c8, 0xffff_ffff, 7])) == [7]
+    assert parse_srt_nak(nak([0x8000_00c8, 100, 7])) == [7]
+    assert parse_srt_nak(nak([5, 0x8000_00c8])) == [5]
+}
+
+test "a NAK expands to at most 1000 ids and reaches the top of the sequence space" {
+    assert parse_srt_nak(nak([0x8000_0000, 0x7fff_ffff])).len() == NAK_MAX_IDS
+    assert parse_srt_nak(nak([0xffff_fffe, 0x7fff_ffff])) == [0x7fff_fffe, 0x7fff_ffff]
+}
+
+test "an SRT ACK needs its whole field" {
+    let packet: Vec<u8> = []
+    packet.push_u16_be(SRT_ACK)
+    pad(mut packet, 16)
+    assert parse_srt_ack(packet) is .None
+    packet.push_u32_be(77)
+    assert parse_srt_ack(packet) == Option.Some(77)
+}
+
+test "data packets expose their sequence and the retransmit bit" {
+    let data: Vec<u8> = b"\x00\x00\x00\x09\x00\x00\x00\x01"
+    assert data_sequence(data) == Option.Some(9)
+    assert !is_retransmit(data)
+    mark_retransmit(mut data)
+    assert is_retransmit(data) && data[4] == 0x04
+    let control: Vec<u8> = b"\x80\x02\x00\x00\x00\x00\x00\x00"
+    mark_retransmit(mut control)
+    assert control[4] == 0 && data_sequence(control) is .None
+}
+
+fn handshake(version: u32, extension: u32, isn: u32, kind: u32, blocks: [u32]) -> Vec<u8> {
+    let packet: Vec<u8> = []
+    packet.push_u16_be(SRT_HANDSHAKE)
+    pad(mut packet, 16)
+    for word in [version, extension, isn, 1500, 8192, kind] { packet.push_u32_be(word) }
+    pad(mut packet, 64)
+    for word in blocks { packet.push_u32_be(word) }
+    packet
+}
+
+test "a conclusion declares its delays wherever the block sits" {
+    let packet = handshake(5, 1, 0, 0xffff_ffff, [0x0005_0001, 0, 0x0002_0003, 0x0001_0500, 3, 0x07d0_0078])
+    assert parse_handshake_latency(packet) == Option.Some(HandshakeLatency { is_response: true, receive_ms: .Some(2000), send_ms: .Some(120) })
+    let one_way = handshake(5, 1, 0, 0xffff_ffff, [0x0001_0003, 0x0001_0500, 2, 0x07d0_0078])
+    assert parse_handshake_latency(one_way) == Option.Some(HandshakeLatency { is_response: false, receive_ms: .Some(2000), send_ms: .None })
+}
+
+test "handshakes without a readable delay block declare nothing" {
+    let block: [u32; 4] = [0x0002_0003, 0, 3, 0x07d0_0078]
+    assert parse_handshake_latency(handshake(4, 1, 0, 0xffff_ffff, block)) is .None
+    assert parse_handshake_latency(handshake(5, 0, 0, 0xffff_ffff, block)) is .None
+    assert parse_handshake_latency(handshake(5, 1, 0, 1, block)) is .None
+    assert parse_handshake_latency(handshake(5, 1, 0, 0xffff_ffff, block[..3])) is .None
+    assert parse_handshake_latency(handshake(5, 1, 0, 0xffff_ffff, [0x0002_0002, 0, 3])) is .None
+}
+
+test "only an induction opens a session" {
+    assert parse_session_start(handshake(4, 2, 0xffff_ffff, 1, [])) == Option.Some(0x7fff_ffff)
+    assert parse_session_start(handshake(5, 2, 9, 0xffff_ffff, [])) is .None
+    assert parse_session_start(handshake(4, 2, 9, 1, [])[..63]) is .None
+}
+
+test "no parser traps on arbitrary bytes" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let packet: Vec<u8> = t.draw<Vec<u8>>()
+        if packet.len() >= 2 && t.draw<bool>() {
+            let kinds: [u16; 6] = [SRT_HANDSHAKE, SRT_ACK, SRT_NAK, SRTLA_ACK, SRTLA_KEEPALIVE, SRTLA_REG2]
+            packet.put_u16_be(0, kinds[t.pick(6)])
+        }
+        let _ = parse_handshake_latency(packet)
+        let _ = parse_session_start(packet)
+        let _ = parse_srt_ack(packet)
+        let _ = keepalive_report(packet)
+        let _ = parse_srtla_ack(packet)
+        mark_retransmit(mut packet)
+        parse_srt_nak(packet).len() <= NAK_MAX_IDS
+    }
+}

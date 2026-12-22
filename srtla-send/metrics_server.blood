@@ -1,0 +1,197 @@
+/// The HTTP endpoint Prometheus scrapes.
+///
+/// It answers `GET /metrics` and `GET /` and closes the connection after each answer, which is all a
+/// scraper needs.
+namespace srtla_send
+
+priv const METRICS_LOG: str = "srtla_send::metrics"
+/// Longest a scrape may take, so a client that says nothing cannot keep its connection.
+priv const SCRAPE_TIMEOUT_MS: u64 = 5_000
+/// Most scrapes at once, so they cannot use up the descriptors that uplinks need.
+priv const MAX_SCRAPES: u64 = 16
+/// Most of a request that is read before it is answered.
+priv const SCRAPE_REQUEST_BYTES: u64 = 4_096
+
+/// What serving needs.
+pub bundle MetricsIo = { std.sys.Net, std.sys.Poll, std.Log, std.os.Libc }
+
+pub linear struct MetricsServer {
+    priv listener: Option<std.os.Fd>
+    priv scrapes: Vec<Scrape>
+    priv next_id: u64 = 0
+}
+
+priv linear struct Scrape {
+    id: u64
+    fd: std.os.Fd
+    deadline_ms: u64
+    request: std.bytes.Bytes
+    response: std.bytes.Bytes
+    writing: bool = false
+}
+
+/// Listens at `addr`. Without an address, or when it cannot be used, nobody ever connects. A failure
+/// is logged, and the sender runs on.
+pub fn MetricsServer.open(addr: Option<std.sys.SocketAddr>, mut poller: std.sys.Poller) -> MetricsServer needs { MetricsIo } {
+    MetricsServer {
+        listener: match addr { .Some(at) => open_metrics_listener(at, mut poller), .None => .None }
+        scrapes: Vec.new_linear()
+    }
+}
+
+priv fn open_metrics_listener(addr: std.sys.SocketAddr, mut poller: std.sys.Poller) -> Option<std.os.Fd> needs { MetricsIo } {
+    try {
+        let socket = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: CLIENT_BACKLOG })?
+        let listener = watch_readable(mut poller, move socket, .MetricsListener)?
+        std.Log.log(.Info, METRICS_LOG, "prometheus /metrics endpoint listening", [.Str("local", bound_text(listener, addr))])
+        .Some(move listener)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.log(.Warn, METRICS_LOG, "failed to bind prometheus endpoint", [
+                .Str("bind", addr.text())
+                .Str("error", io_error_text(std.sys.IoError { kind, path }))
+            ])
+            .None
+        }
+    }
+}
+
+/// Handles a wakeup for the listener or for one of the scrapes. `render` puts the metrics together,
+/// and is only called for a request that asks for them.
+pub fn MetricsServer.ready(
+    mut m: MetricsServer,
+    source: Source,
+    mut poller: std.sys.Poller,
+    now_ms: u64,
+    render: || -> str,
+) needs { MetricsIo } {
+    match source {
+        .MetricsListener => m.accept_scrapes(mut poller, now_ms)
+        .MetricsClient { id } => {
+            let .Some(at) = m.scrapes.find_index() { s => s.id == id } else { return }
+            let open = try { m.scrapes[at].advance(mut poller, render)? } catch { std.sys.IoError { kind, path } => {
+                m.scrapes[at].log_end("prometheus scrape error", .Some(io_error_text(std.sys.IoError { kind, path })))
+                false
+            } }
+            if !open { m.drop_scrape(at, mut poller) }
+        }
+        _ => {}
+    }
+}
+
+priv fn MetricsServer.accept_scrapes(mut m: MetricsServer, mut poller: std.sys.Poller, now_ms: u64) needs { MetricsIo } {
+    let .Some(listener) = m.listener else { return }
+    while true {
+        let id = m.next_id
+        let fd = try { watch_readable(mut poller, std.sys.Net.accept(listener)?, .MetricsClient { id })? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { kind, path } => {
+                let error = io_error_text(std.sys.IoError { kind, path })
+                std.Log.log(.Debug, METRICS_LOG, "prometheus accept error", [.Str("error", error)])
+                return
+            }
+        }
+        m.next_id += 1
+        m.scrapes.push(Scrape {
+            id
+            fd
+            deadline_ms: now_ms.saturating_add(SCRAPE_TIMEOUT_MS)
+            request: std.bytes.Bytes.new()
+            response: std.bytes.Bytes.new()
+        })
+        if m.scrapes.len() > MAX_SCRAPES {
+            m.scrapes[MAX_SCRAPES].log_end("prometheus connection limit reached, closing", .None)
+            m.drop_scrape(MAX_SCRAPES, mut poller)
+        }
+    }
+}
+
+priv fn MetricsServer.drop_scrape(mut m: MetricsServer, at: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(Scrape { fd, .. }) = m.scrapes.try_remove(at) else { return }
+    close_watched(mut poller, move fd)
+}
+
+/// Reads or writes once, and returns whether there is more to do.
+priv fn Scrape.advance(mut s: Scrape, mut poller: std.sys.Poller, render: || -> str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    if !s.writing {
+        let room = SCRAPE_REQUEST_BYTES - s.request.len()
+        let n = try { std.sys.Net.recv_upto(s.fd, mut s.request, room)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true
+            _ => ?
+        }
+        let whole = n == 0 || n == room || std.text.from_utf8_lossy(s.request).contains("\r\n\r\n")
+        if !whole { return true }
+        s.response.push_str(scrape_response(s.request, render))
+    }
+    if send_waiting(s.fd, mut s.response)? { return false }
+    if !s.writing {
+        s.writing = true
+        watch_client(mut poller, s.fd, .MetricsClient { id: s.id }, true)?
+    }
+    true
+}
+
+/// The whole answer to `request`, headers included.
+priv fn scrape_response(request: [u8], render: || -> str) -> str {
+    if !(scrape_path(request) is .Some("/metrics" | "/")) {
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+    let body = render()
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ${body.len()}\r\nConnection: close"
+    "$head\r\n\r\n$body"
+}
+
+/// What a `GET` asks for, or `.None` for anything else.
+priv fn scrape_path(request: [u8]) -> Option<str> {
+    let end = request.find_byte_opt(13)?
+    let line = std.text.from_utf8_slice(request[..end]) ?? return .None
+    let words = line.split(" ")
+    if words.len() < 2 || !std.text.eq_ignore_ascii_case(words[0], "GET") { return .None }
+    .Some(words[1].clone())
+}
+
+/// Logs why a connection is closed. The system is asked for the peer only if the line is wanted.
+priv fn Scrape.log_end(s: Scrape, what: str, error: Option<str>) needs { std.Log, std.os.Libc } {
+    if !std.Log.enabled(.Debug, METRICS_LOG) { return }
+    let fields: Vec<std.log.Field> = [.Str("peer", peer_text(s.fd))]
+    if error is .Some(e) { fields.push(.Str("error", e)) }
+    std.Log.log(.Debug, METRICS_LOG, what, fields)
+}
+
+/// The address at the other end of `fd`.
+priv fn peer_text(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let addr = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128 }
+    try {
+        std.os.Libc.getpeername(fd.borrow().raw_fd(), mut addr, mut len)?
+        std.os.sockaddr_decode(addr, len.len)?.text()
+    } catch { std.os.Errno { .. } => "unknown" }
+}
+
+/// When `expire` has something to do.
+pub fn MetricsServer.next_deadline(m: MetricsServer) -> Option<u64> {
+    let first: Option<u64> = .None
+    for s in m.scrapes { first = .Some(std.num.min(first ?? s.deadline_ms, s.deadline_ms)) }
+    first
+}
+
+/// Closes the scrapes that have taken too long.
+pub fn MetricsServer.expire(mut m: MetricsServer, mut poller: std.sys.Poller, now_ms: u64) needs { MetricsIo } {
+    let at: u64 = 0
+    while at < m.scrapes.len() {
+        if now_ms < m.scrapes[at].deadline_ms { at += 1; continue }
+        m.scrapes[at].log_end("prometheus scrape timed out", .None)
+        m.drop_scrape(at, mut poller)
+    }
+}
+
+pub fn MetricsServer.close(move m: MetricsServer, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let MetricsServer { listener, scrapes, .. } = move m
+    scrapes.drain_with() { move s =>
+        let Scrape { fd, .. } = move s
+        close_watched(mut poller, move fd)
+    }
+    match move listener { .Some(fd) => close_watched(mut poller, move fd), .None => {} }
+}

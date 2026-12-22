@@ -1,0 +1,66 @@
+/// The C calls the sockets and lookups need beyond what `std.os` wraps.
+///
+/// A C pointer crosses as the `u64` it is, on the 64-bit targets this builds for, and memory C owns is read by
+/// copying it out. So nothing here can hold on to a pointer whose lifetime the compiler can't see.
+namespace srtla_send
+
+priv shareable extern service CMemory {
+    /// `memmove(p, p, 0)` answers `p`: how a slice's address is learned.
+    fn address(@ptr buf: [u8], @ptr same: [u8], n: std.ffi.CSize) -> u64 = "memmove"
+    fn address_of_names(
+        @ptr buf: [std.os.SockAddrIn], @ptr same: [std.os.SockAddrIn], n: std.ffi.CSize,
+    ) -> u64 = "memmove"
+    fn address_of_parts(@ptr buf: [MessagePart], @ptr same: [MessagePart], n: std.ffi.CSize) -> u64 = "memmove"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    @target(os: "linux") fn errno_at_linux() -> u64 = "__errno_location"
+    @target(os: "macos") fn errno_at_darwin() -> u64 = "__error"
+    fn length(text: u64) -> std.ffi.CSize = "strlen"
+}
+
+/// The bundle a function names when it touches sockets or lookups.
+pub bundle NetSys = { CMemory, BatchSys, InterfaceSys, LookupSys, std.os.Libc }
+
+priv fn address_of(bytes: [u8]) -> u64 needs { CMemory } {
+    CMemory.address(bytes, bytes, std.ffi.CSize.from_u64(0))
+}
+
+/// Fills `to` from memory C owns. `from` must have that many bytes.
+priv fn copy_from_c(mut to: [u8], from: u64) needs { CMemory } {
+    let _ = CMemory.copy_out(mut to, from, std.ffi.CSize.from_u64(to.len))
+}
+
+/// The C string at `text`, with anything that isn't UTF-8 replaced.
+priv fn text_from_c(text: u64) -> str needs { CMemory } {
+    if text == 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(CMemory.length(text).to_u64(), 0)
+    copy_from_c(mut bytes, text)
+    str.from_utf8_lossy(bytes)
+}
+
+/// The error the last C call on this thread left behind.
+priv fn last_errno() -> i32 needs { CMemory } {
+    let code: [u8; 4] = [0; 4]
+    copy_from_c(mut code, if std.os.target() is .Linux { CMemory.errno_at_linux() } else { CMemory.errno_at_darwin() })
+    std.bytes.load_i32_le(code, 0)
+}
+
+/// The IP address and scope in a `struct sockaddr` that C owns, with port 0. `None` for another kind of address.
+priv fn socket_addr_from_c(sockaddr: u64) -> Option<std.sys.SocketAddr> needs { CMemory } {
+    if sockaddr == 0 { return .None }
+    let head: [u8; 2] = [0; 2]
+    copy_from_c(mut head, sockaddr)
+    // Darwin puts a length byte before a one-byte family.
+    let family = if std.os.linux() { std.bytes.load_u16_le(head, 0).to_i32() } else { head[1].to_i32() }
+    if family == std.os.AF_INET {
+        let v4: [u8; 8] = [0; 8]
+        copy_from_c(mut v4, sockaddr)
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(v4, 4)), 0))
+    }
+    if family == std.os.AF_INET6 {
+        let v6: [u8; 28] = [0; 28]
+        copy_from_c(mut v6, sockaddr)
+        let ip = std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(v6, 8), lo: std.bytes.load_u64_be(v6, 16) }
+        return .Some(std.sys.SocketAddr.v6_scoped(ip, 0, std.bytes.load_u32_le(v6, 24)))
+    }
+    .None
+}

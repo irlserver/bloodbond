@@ -1,0 +1,129 @@
+/// Why a socket operation failed, worded for the log.
+namespace srtla_send
+
+@derive(Eq, Show)
+pub enum SocketFailure {
+    /// The system call itself failed.
+    Os { code: i32 }
+    /// The cause, then the step it broke, then what that step was part of.
+    Steps { chain: Vec<str> }
+    /// A batch stopped after `sent` of its `total` datagrams. No `code` means the kernel took none and said nothing.
+    Batch { sent: u64, total: u64, code: Option<i32> }
+    /// A name lookup took longer than it may.
+    TimedOut { after_ms: u64 }
+}
+
+/// A failed step whose cause is an errno.
+fn SocketFailure.step(what: str, code: i32) -> SocketFailure { .Steps { chain: [os_error_text(code), what.clone()] } }
+
+/// The same failure seen from one step further out.
+fn SocketFailure.within(move f: SocketFailure, what: str) -> SocketFailure {
+    match move f {
+        .Steps { chain } => {
+            chain.push(what.clone())
+            .Steps { chain }
+        }
+        other => .Steps { chain: [other.text(), what.clone()] }
+    }
+}
+
+/// One line. For a chain of steps, only the outermost.
+pub fn SocketFailure.text(f: SocketFailure) -> str {
+    match f {
+        .Os { code } => os_error_text(code)
+        .Steps { chain } => chain[chain.len() - 1].clone()
+        .TimedOut { after_ms } => "timed out after ${after_ms / 1_000}s"
+        .Batch { sent, total, code } => {
+            let cause = match code {
+                .Some(c) => os_error_text(c)
+                .None => "sendmmsg accepted no datagrams"
+            }
+            "$sent of $total datagrams sent before the socket failed: $cause"
+        }
+    }
+}
+
+/// Every step and then the cause, outermost first.
+pub fn SocketFailure.reasons(f: SocketFailure) -> Vec<str> {
+    match f {
+        .Steps { chain } => [chain[chain.len() - 1 - i].clone() for i in 0..chain.len()]
+        .Os { .. } | .Batch { .. } | .TimedOut { .. } => [f.text()]
+    }
+}
+
+/// The errno's name and text for a system call that failed, else the same line as `text`.
+pub fn SocketFailure.debug_text(f: SocketFailure) -> str {
+    match f {
+        .Os { code } => os_error_debug(code)
+        .Steps { .. } | .Batch { .. } | .TimedOut { .. } => f.text()
+    }
+}
+
+/// `No route to host (os error 65)`.
+pub fn os_error_text(code: i32) -> str { "${os_error_message(code)} (os error $code)" }
+
+/// `Os { code: 65, kind: HostUnreachable, message: "No route to host" }`.
+pub fn os_error_debug(code: i32) -> str {
+    "Os { code: $code, kind: ${os_error_kind(code)}, message: \"${os_error_message(code)}\" }"
+}
+
+/// The system's own text for an errno, with the ones an interface that went away can cause and `std.os` can't name.
+priv fn os_error_message(code: i32) -> str {
+    match (std.os.linux(), code) {
+        (true, 6) => "No such device or address"
+        (false, 6) => "Device not configured"
+        (_, 14) => "Bad address"
+        (true, 19) => "No such device"
+        (false, 19) => "Operation not supported by device"
+        (true, 89) | (false, 39) => "Destination address required"
+        (true, 100) | (false, 50) => "Network is down"
+        (true, 102) | (false, 52) => "Network dropped connection on reset"
+        (true, 112) | (false, 64) => "Host is down"
+        (true, 126) => "Required key not available"
+        _ => {
+            let errno = std.os.Errno { code }
+            errno.message()
+        }
+    }
+}
+
+/// The broad class of an errno, named for the log.
+priv fn os_error_kind(code: i32) -> str {
+    if code == (if std.os.linux() { 100 } else { 50 }) { return "NetworkDown" }
+    let errno = std.os.Errno { code }
+    match errno.name() {
+        "EADDRINUSE" => "AddrInUse"
+        "EADDRNOTAVAIL" => "AddrNotAvailable"
+        "EBUSY" => "ResourceBusy"
+        "ECONNABORTED" => "ConnectionAborted"
+        "ECONNREFUSED" => "ConnectionRefused"
+        "ECONNRESET" => "ConnectionReset"
+        "EEXIST" => "AlreadyExists"
+        "EFBIG" => "FileTooLarge"
+        "EHOSTUNREACH" => "HostUnreachable"
+        "EINTR" => "Interrupted"
+        "EINVAL" => "InvalidInput"
+        "EISDIR" => "IsADirectory"
+        "ELOOP" => "FilesystemLoop"
+        "ENOENT" => "NotFound"
+        "ENOMEM" => "OutOfMemory"
+        "ENOSPC" => "StorageFull"
+        "ENOSYS" | "EOPNOTSUPP" => "Unsupported"
+        "ENOTSUP" => if std.os.linux() { "Unsupported" } else { "Uncategorized" }
+        "ENAMETOOLONG" => "InvalidFilename"
+        "ENETUNREACH" => "NetworkUnreachable"
+        "ENOTCONN" => "NotConnected"
+        "ENOTDIR" => "NotADirectory"
+        "ENOTEMPTY" => "DirectoryNotEmpty"
+        "EPIPE" => "BrokenPipe"
+        "EROFS" => "ReadOnlyFilesystem"
+        "ESPIPE" => "NotSeekable"
+        "ETIMEDOUT" => "TimedOut"
+        "EXDEV" => "CrossesDevices"
+        "EINPROGRESS" => "InProgress"
+        "EMFILE" | "ENFILE" => "TooManyOpenFiles"
+        "EACCES" | "EPERM" => "PermissionDenied"
+        "EAGAIN" => "WouldBlock"
+        _ => "Uncategorized"
+    }
+}

@@ -1,0 +1,217 @@
+/// The statistics that clients read: what each link has measured, and what the scheduler makes of it.
+///
+/// Everything is given as measured. What it means for a bitrate is for the reader to decide.
+namespace srtla_send
+
+pub struct LinkStats {
+    pub ip: std.sys.IpAddr
+    pub label: str
+    /// The receiver has confirmed the registration.
+    pub connected: bool
+    /// Nothing has arrived within the timeout.
+    pub timed_out: bool
+    pub window: i32
+    pub in_flight: i32
+    pub weight: u8
+    /// What selection multiplies the score by. 1 while quality scoring is off.
+    pub quality_multiplier: f64
+    /// Packets in flight above which the link is passed over. `.None` until it has a target rate.
+    pub in_flight_cap: Option<i32>
+    pub verdict: Option<bond.LinkClassification>
+    pub congestion: Option<bond.LinkCcSnapshot>
+    pub measured: bond.Telemetry
+}
+
+pub struct StatsSnapshot {
+    pub mode: bond.Mode = .Enhanced
+    /// Whether quality scoring is in use, which it never is in classic mode.
+    pub quality_enabled: bool = true
+    pub estimated_max_delay_ms: u32 = 0
+    pub selected_delay_ms: u32 = 0
+    pub negotiated_latency_ms: u32 = 0
+    pub links: Vec<LinkStats>
+}
+
+/// What is known before the first tick.
+pub fn StatsSnapshot.new() -> StatsSnapshot { StatsSnapshot { links: [] } }
+
+/// The state of every link at `now_ms`, with what the classifiers last said about each.
+pub fn StatsSnapshot.collect(
+    links: [bond.Link],
+    settings: bond.Settings,
+    classification: Option<bond.ClassificationResult>,
+    congestion: Option<Map<u64, bond.LinkCcSnapshot>>,
+    now_ms: u64,
+) -> StatsSnapshot {
+    let snapshot = StatsSnapshot {
+        mode: settings.mode
+        quality_enabled: settings.scores_quality()
+        negotiated_latency_ms: settings.negotiated_latency_ms
+        links: Vec.with_capacity(links.len())
+    }
+    if classification is .Some(c) {
+        snapshot.estimated_max_delay_ms = c.estimated_max_delay_ms
+        snapshot.selected_delay_ms = c.selected_delay_ms
+    }
+    for l in links {
+        let verdict: Option<bond.LinkClassification> = match classification {
+            .Some(c) => c.per_link.find() { v => v.conn_id == l.conn_id }
+            .None => .None
+        }
+        let cc: Option<bond.LinkCcSnapshot> = match congestion { .Some(m) => m.get_cloned(l.conn_id), .None => .None }
+        let target_bps: u64 = match cc { .Some(c) => c.target_bps, .None => 0 }
+        let measured = l.telemetry(now_ms)
+        snapshot.links.push(LinkStats {
+            ip: l.local_ip
+            label: l.label.clone()
+            connected: l.connected
+            timed_out: l.is_timed_out(now_ms)
+            window: l.window
+            in_flight: l.in_flight_packets
+            weight: l.link_weight
+            quality_multiplier: if snapshot.quality_enabled { bond.calculate_quality_multiplier(l, now_ms) } else { 1.0 }
+            in_flight_cap: bond.in_flight_cap_packets(target_bps, measured.rtt_min_ms)
+            verdict
+            congestion: cc
+            measured
+        })
+    }
+    snapshot
+}
+
+pub fn LinkStats.is_active(l: LinkStats) -> bool { l.connected && !l.timed_out }
+
+pub fn LinkStats.rtt_ms(l: LinkStats) -> u32 { l.measured.rtt_ms.to_u32() }
+
+pub fn LinkStats.bitrate_bytes_per_sec(l: LinkStats) -> u32 {
+    (l.measured.bitrate_mbps * 1_000_000.0 / 8.0).to_u32()
+}
+
+pub fn StatsSnapshot.active_links(s: StatsSnapshot) -> u64 {
+    let n: u64 = 0
+    for l in s.links { if l.is_active() { n += 1 } }
+    n
+}
+
+pub fn StatsSnapshot.total_window(s: StatsSnapshot) -> i32 {
+    let sum: i32 = 0
+    for l in s.links { if l.is_active() { sum = sum.wrapping_add(l.window) } }
+    sum
+}
+
+pub fn StatsSnapshot.total_in_flight(s: StatsSnapshot) -> i32 {
+    let sum: i32 = 0
+    for l in s.links { if l.is_active() { sum = sum.wrapping_add(l.in_flight) } }
+    sum
+}
+
+/// The two orders in which clients have always been sent the members: as documented in an event, and
+/// sorted in the answer to a request.
+@derive(Copy, Eq, Show)
+pub enum MemberOrder { Documented, Sorted }
+
+pub fn StatsSnapshot.to_json(s: StatsSnapshot, order: MemberOrder) -> str {
+    let links = "["
+    for i in 0..s.links.len() {
+        if i > 0 { links.push(",") }
+        links.push(ordered_object(link_members(s.links[i]), order))
+    }
+    links.push("]")
+    ordered_object([
+        JsonField { key: "mode", json: json_str(s.mode.name()) }
+        JsonField { key: "quality_enabled", json: "${s.quality_enabled}" }
+        JsonField { key: "active_links", json: "${s.active_links()}" }
+        JsonField { key: "total_links", json: "${s.links.len()}" }
+        JsonField { key: "total_window", json: "${s.total_window()}" }
+        JsonField { key: "total_in_flight", json: "${s.total_in_flight()}" }
+        JsonField { key: "weak_link_estimated_max_delay_ms", json: "${s.estimated_max_delay_ms}" }
+        JsonField { key: "weak_link_selected_delay_ms", json: "${s.selected_delay_ms}" }
+        JsonField { key: "negotiated_latency_ms", json: "${s.negotiated_latency_ms}" }
+        JsonField { key: "links", json: links }
+    ], order)
+}
+
+priv fn ordered_object(move fields: Vec<JsonField>, order: MemberOrder) -> str {
+    if order is .Sorted { fields.sort_by() { a, b => std.bytes.cmp(a.key, b.key) } }
+    json_object(fields)
+}
+
+priv fn link_members(l: LinkStats) -> Vec<JsonField> {
+    let m = l.measured
+    let fields: Vec<JsonField> = [
+        JsonField { key: "ip", json: json_str(l.ip.text()) }
+        JsonField { key: "label", json: json_str(l.label) }
+        JsonField { key: "connected", json: "${l.connected}" }
+        JsonField { key: "timed_out", json: "${l.timed_out}" }
+        JsonField { key: "window", json: "${l.window}" }
+        JsonField { key: "in_flight", json: "${l.in_flight}" }
+        JsonField { key: "rtt_ms", json: "${l.rtt_ms()}" }
+        JsonField { key: "nak_count", json: "${m.nak_count}" }
+        JsonField { key: "bitrate_bytes_per_sec", json: "${l.bitrate_bytes_per_sec()}" }
+        JsonField { key: "rtt_min_ms", json: json_f64(m.rtt_min_ms) }
+        JsonField { key: "rtt_velocity", json: json_f64(m.rtt_velocity) }
+        JsonField { key: "base_score", json: "${m.base_score}" }
+        JsonField { key: "quality_multiplier", json: json_f64(l.quality_multiplier) }
+    ]
+    push_verdict_members(mut fields, l.verdict)
+    push_congestion_members(mut fields, l.congestion)
+    let cap = l.in_flight_cap ?? 0
+    fields.append_move([
+        JsonField { key: "batch_regime", json: json_str(m.batch_regime.name()) }
+        JsonField { key: "stall_gated", json: "${m.stall_latched}" }
+        JsonField { key: "stall_gate_events", json: "${m.stall_gate_events}" }
+        JsonField { key: "weight", json: "${l.weight}" }
+        JsonField { key: "silence_pulls", json: "${m.silence_pulls}" }
+        JsonField { key: "sole_carrier", json: "${m.sole_carrier}" }
+        JsonField { key: "sole_carrier_excluded", json: "${m.sole_carrier_excluded}" }
+        JsonField { key: "sole_carrier_elections", json: "${m.sole_carrier_elections}" }
+        JsonField { key: "in_flight_cap_packets", json: "${std.num.max(cap, 0)}" }
+        JsonField { key: "in_flight_cap_active", json: "${l.in_flight_cap is .Some && l.in_flight > cap}" }
+        JsonField { key: "data_packets_queued_total", json: "${m.data_packets_queued_total}" }
+        JsonField { key: "srtla_ack_entries_total", json: "${m.srtla_ack_entries_total}" }
+    ])
+    if m.last_srtla_ack_age_ms is .Some(age) {
+        fields.push(JsonField { key: "last_srtla_ack_age_ms", json: "$age" })
+    }
+    fields.push(JsonField { key: "srtla_ack_epoch", json: "${m.srtla_ack_epoch}" })
+    fields
+}
+
+priv fn push_verdict_members(mut fields: Vec<JsonField>, verdict: Option<bond.LinkClassification>) {
+    let (weak, reason, share, threshold): (bool, str, u32, u32) = match verdict {
+        .Some(v) => (v.weak, v.reason.name(), v.share_permille, v.threshold_permille)
+        .None => (false, "unknown", 0, 0)
+    }
+    fields.append_move([
+        JsonField { key: "weak", json: "$weak" }
+        JsonField { key: "weak_reason", json: json_str(reason) }
+        JsonField { key: "weak_share_permille", json: "$share" }
+        JsonField { key: "weak_threshold_permille", json: "$threshold" }
+    ])
+}
+
+priv fn push_congestion_members(mut fields: Vec<JsonField>, congestion: Option<bond.LinkCcSnapshot>) {
+    let state = match congestion { .Some(c) => c.state.name(), .None => "unknown" }
+    let c = congestion ?? bond.LinkCcSnapshot {
+        state: .Bootstrap
+        climb_mode: .Normal
+        target_bps: 0
+        rtt_ewma_ms: 0.0
+        rtt_var_ms: 0.0
+        rtt_min_ms: 0.0
+        loss_permille: 0
+        loss_ewma: 0.0
+        loss_degraded: false
+    }
+    fields.append_move([
+        JsonField { key: "cc_state", json: json_str(state) }
+        JsonField { key: "cc_climb_mode", json: json_str(c.climb_mode.name()) }
+        JsonField { key: "cc_target_bps", json: "${c.target_bps}" }
+        JsonField { key: "cc_rtt_ewma_ms", json: json_f64(c.rtt_ewma_ms) }
+        JsonField { key: "cc_rtt_var_ms", json: json_f64(c.rtt_var_ms) }
+        JsonField { key: "cc_rtt_min_ms", json: json_f64(c.rtt_min_ms) }
+        JsonField { key: "cc_loss_permille", json: "${c.loss_permille}" }
+        JsonField { key: "cc_loss_ewma", json: json_f64(c.loss_ewma) }
+        JsonField { key: "cc_loss_degraded", json: "${c.loss_degraded}" }
+    ])
+}

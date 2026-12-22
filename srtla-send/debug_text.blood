@@ -1,0 +1,67 @@
+/// Text the way log lines and error messages quote it.
+namespace srtla_send
+
+/// `s` in double quotes, with everything that would not print written as an escape.
+pub fn debug_str(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        match c {
+            0 => out.push("\\0")
+            9 => out.push("\\t")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            _ => if is_printed(c) {
+                std.text.push_char(mut out, c)
+            } else {
+                out.push("\\u{")
+                std.text.push_hex_u64(mut out, c.to_u64(), 0)
+                out.push("}")
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn is_printed(c: std.text.Char) -> bool {
+    if c < 0x7f { return c >= 0x20 }
+    c >= 0xa0 && std.text.char_width(c) > 0 && !std.text.is_whitespace(c)
+}
+
+/// `s` without the white space around it, by Unicode's definition of white space.
+pub fn trim_spaces(s: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() {
+        let c = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(c.c) { break }
+        from += c.len
+    }
+    let to = s.len()
+    while to > from {
+        let start = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, start).c) { break }
+        to = start
+    }
+    s[from..to]
+}
+
+/// The operating system's text for an error, with its number: `Permission denied (os error 13)`.
+pub fn io_error_text(e: std.sys.IoError) -> str {
+    let code = match e.kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .Other { code } => code
+        .UnexpectedEof => return e.kind.message()
+    }
+    os_error_text(code)
+}

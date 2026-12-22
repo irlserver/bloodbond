@@ -1,0 +1,10 @@
+namespace srtla_send
+
+test "every source survives the round trip through its token" {
+    let all: [Source; 10] = [
+        .Encoder, .Uplink { generation: 77 }, .Signal, .Stdin, .Priority, .ControlListener,
+        .ControlClient { id: 3 }, .MetricsListener, .MetricsClient { id: 9 }, .Lookup,
+    ]
+    for s in all { assert Source.from_token(s.token()) == .Some(s) }
+    assert Source.from_token(std.sys.Token { raw: 5 }) == .None
+}

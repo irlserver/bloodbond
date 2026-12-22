@@ -1,0 +1,35 @@
+namespace srtla_send
+
+test "a system error reads as its text, and in full with its kind" {
+    let refused = SocketFailure.Os { code: std.os.ECONNREFUSED }
+    let code = std.os.ECONNREFUSED
+    assert refused.text() == "Connection refused (os error $code)"
+    assert refused.debug_text() == "Os { code: $code, kind: ConnectionRefused, message: \"Connection refused\" }"
+    assert refused.reasons() == ["Connection refused (os error $code)"]
+}
+
+test "an interface that went down has a name although std has none for it" {
+    let code: i32 = if std.os.linux() { 100 } else { 50 }
+    assert os_error_text(code) == "Network is down (os error $code)"
+    assert os_error_debug(code) == "Os { code: $code, kind: NetworkDown, message: \"Network is down\" }"
+}
+
+test "an errno nobody knows is still a line" {
+    let prefix = if std.os.linux() { "Unknown error " } else { "Unknown error: " }
+    assert os_error_debug(9999) == "Os { code: 9999, kind: Uncategorized, message: \"${prefix}9999\" }"
+}
+
+test "a failed step reads as the outermost step, with the causes beneath it" {
+    let f = SocketFailure.step("bind socket", std.os.EADDRINUSE).within("add uplink")
+    assert f.text() == "add uplink"
+    assert f.reasons() == ["add uplink", "bind socket", os_error_text(std.os.EADDRINUSE)]
+    assert SocketFailure.Os { code: 1 }.within("outer").reasons() == ["outer", "Operation not permitted (os error 1)"]
+}
+
+test "a broken batch says how far it got" {
+    let why = os_error_text(std.os.EMSGSIZE)
+    assert SocketFailure.Batch { sent: 2, total: 5, code: .Some(std.os.EMSGSIZE) }.text()
+        == "2 of 5 datagrams sent before the socket failed: $why"
+    assert SocketFailure.Batch { sent: 0, total: 5, code: .None }.text()
+        == "0 of 5 datagrams sent before the socket failed: sendmmsg accepted no datagrams"
+}

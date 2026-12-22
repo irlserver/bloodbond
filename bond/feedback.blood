@@ -1,0 +1,76 @@
+/// Hands the receiver's ACKs and NAKs to the links they concern.
+namespace bond
+
+/// Charges a NAK to the uplink that sent the packet and returns its index, or `.None` if no link
+/// took it.
+///
+/// The tracker names the link that carried the packet. Once it does, no other link is tried, so a
+/// repeated NAK for a sequence already settled is never blamed on somebody else. Only a sequence the
+/// tracker has forgotten goes to the first link that still has it logged.
+pub fn attribute_nak(mut links: [Link], tracker: SequenceTracker, seq: u32, classic: bool, now_ms: u64) -> Option<u64> needs { std.Log } {
+    if tracker.get(seq, now_ms) is .Some(owner) && links.find_index({ l => l.conn_id == owner }) is .Some(i) {
+        return if charge_nak(mut links[i], seq, classic, now_ms, "\"tracker\"") { .Some(i) } else { .None }
+    }
+    for i in 0..links.len() {
+        if charge_nak(mut links[i], seq, classic, now_ms, "\"scan\"") { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the link took the NAK. The packet's age beside the link's round trip tells reordering
+/// from loss: a receiver cannot have noticed a loss sooner than one round trip.
+priv fn charge_nak(mut link: Link, seq: u32, classic: bool, now_ms: u64, via: str) -> bool needs { std.Log } {
+    let logged = link.logged_send(seq.cast_signed())
+    if !link.handle_nak(seq.cast_signed(), classic, now_ms) { return false }
+    if std.Log.enabled(.Debug, ROUTING_LOG) {
+        let age = match logged {
+            .Some(.Some(sent)) => "Some(${now_ms.saturating_sub(sent)})"
+            _ => "None"
+        }
+        std.Log.log(.Debug, ROUTING_LOG, "nak attributed", [
+            .Str("link", link.label),
+            .Uint("seq", seq.to_u64()),
+            .Str("age_ms", age),
+            .Uint("rtt_ms", link.telemetry(now_ms).rtt_ms.to_u64()),
+            .Bool("resend", logged is .Some(.None)),
+            .Str("via", via),
+        ])
+    }
+    true
+}
+
+/// Applies the ACKs and NAKs that arrived on link `idx`.
+pub fn apply_link_feedback(mut links: [Link], idx: u64, tracker: SequenceTracker, classic: bool, incoming: Incoming, now_ms: u64) needs { std.Log } {
+    if idx >= links.len() { return }
+
+    // The receiver has the data, so every link settles what a cumulative ACK covers. Only the link
+    // that carried the acknowledged packet may time it, and only from the copy that came back on
+    // that same link: the receiver sends each ACK down every uplink, and a copy from elsewhere would
+    // measure another link's downlink. Duplicate probes are not in the tracker, so a link that only
+    // probed never owns the sequence.
+    for field in incoming.ack_numbers {
+        let acked = srt_ack_last_acked(field)
+        let owner = tracker.get(acked.cast_unsigned(), now_ms)
+        for i in 0..links.len() {
+            let owns = i == idx && owner == .Some(links[i].conn_id)
+            links[i].handle_srt_ack(acked, now_ms, owns)
+        }
+    }
+
+    // An SRTLA ACK lists only what arrived on the link it comes back on, so it proves delivery there
+    // whatever the packet logs still hold.
+    links[idx].note_srtla_ack_arrival(incoming.srtla_ack_numbers.len(), now_ms)
+    for field in incoming.srtla_ack_numbers {
+        let seq = field.cast_signed()
+        // The arrival link goes first, because a probed sequence is in two logs at once. If it does
+        // not know the sequence, another link may forget it, but that link has proved nothing.
+        if !links[idx].handle_srtla_ack_specific(seq, classic, now_ms) {
+            for i in 0..links.len() {
+                if i != idx && links[i].handle_srtla_ack_foreign(seq) { break }
+            }
+        }
+        for link in mut links { link.handle_srtla_ack_global() }
+    }
+
+    for seq in incoming.nak_numbers { attribute_nak(mut links, tracker, seq, classic, now_ms) }
+}

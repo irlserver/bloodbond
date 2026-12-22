@@ -1,0 +1,7 @@
+/// `wire`: the SRT and SRTLA packet formats a bonding sender reads and writes. Every function maps
+/// bytes to values or back, so the package holds no state and is allowed no capabilities.
+Package {
+    name: "wire"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

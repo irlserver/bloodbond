@@ -1,0 +1,93 @@
+namespace bond
+
+/// Queues until the batch asks to be sent, and returns how many packets that took.
+fn packets_until_full(mut b: Batch) -> u64 {
+    let packet: [u8; 100] = [0; 100]
+    let n: u64 = 1
+    while !b.queue_packet(packet, .Some(n.to_u32()), 0) { n += 1 }
+    n
+}
+
+test "each regime has its own batch size" {
+    let b = Batch.new()
+    assert packets_until_full(mut b) == 16
+    b.reset()
+    assert !b.has_queued_packets() && b.queued_count() == 0
+    b.update_regime_for_bps(0.0)
+    assert packets_until_full(mut b) == 4
+    b.reset()
+    b.update_regime_for_bps(6_000_000.0)
+    assert packets_until_full(mut b) == 32
+}
+
+test "both regime thresholds belong to the quieter side" {
+    assert Regime.from_bps(100_000.0) == Regime.LowActivity
+    assert Regime.from_bps(LOW_ACTIVITY_THRESHOLD_BPS) == Regime.LowActivity
+    assert Regime.from_bps(2_000_000.0) == Regime.Normal
+    assert Regime.from_bps(HIGH_LOAD_THRESHOLD_BPS) == Regime.Normal
+    assert Regime.from_bps(HIGH_LOAD_THRESHOLD_BPS + 1.0) == Regime.HighLoad
+    assert Regime.HighLoad.name() == "high_load"
+}
+
+test "a queue is due 15 ms after the last send and never when empty" {
+    provide { std.Log.Null } {
+        let b = Batch.new()
+        assert !b.needs_time_flush(1_000)
+        let _ = b.queue_packet(b"ab", .Some(1), 0)
+        assert !b.needs_time_flush(14) && b.needs_time_flush(15)
+        let _ = b.drain(100)
+        let _ = b.queue_packet(b"cd", .Some(2), 101)
+        assert !b.needs_time_flush(114) && b.needs_time_flush(115)
+    }
+}
+
+test "drained packets keep their bytes, sequences and times" {
+    provide { std.Log.Null } {
+        let b = Batch.new()
+        let _ = b.queue_packet(b"abc", .Some(7), 10)
+        let _ = b.queue_packet(b"", .None, 11)
+        let _ = b.queue_packet(b"de", .Some(9), 12)
+        let sent = b.drain(20)
+        assert !b.has_queued_packets() && sent.len() == 3
+        assert sent.packet(0) == b"abc" && sent.packet(1).is_empty() && sent.packet(2) == b"de"
+        assert sent.sequence(0) == Option.Some(7) && sent.sequence(1) is .None
+        assert sent.queued_ms(2) == 12
+        assert b.drain(21).is_empty()
+    }
+}
+
+test "a recycled batch is empty and does not replace packets queued since" {
+    provide { std.Log.Null } {
+        let b = Batch.new()
+        let _ = b.queue_packet(b"abc", .Some(1), 0)
+        let first = b.drain(1)
+        b.recycle(move first)
+        assert !b.has_queued_packets()
+        let _ = b.queue_packet(b"xy", .Some(2), 2)
+        let second = b.drain(3)
+        assert second.len() == 1 && second.packet(0) == b"xy"
+        let _ = b.queue_packet(b"z", .Some(3), 4)
+        b.recycle(move second)
+        assert b.queued_count() == 1 && b.drain(5).packet(0) == b"z"
+    }
+}
+
+/// Queues, drains and recycles one batch of 16 packets.
+@budget(max_heap_allocs: 0)
+fn send_one_batch(mut b: Batch, packet: [u8]) needs { std.Log } {
+    for i in 0..16u32 { let _ = b.queue_packet(packet, .Some(i), 0) }
+    let sent = b.drain(1)
+    b.recycle(move sent)
+}
+
+test "sending in a steady state does not allocate" {
+    provide { std.Log.Null } {
+        let b = Batch.new()
+        let packet: [u8; 1316] = [0; 1316]
+        for i in 0..16u32 { let _ = b.queue_packet(packet, .Some(i), 0) }
+        let warm = b.drain(1)
+        b.recycle(move warm)
+        for _ in 0..4u64 { send_one_batch(mut b, packet) }
+        assert !b.has_queued_packets()
+    }
+}

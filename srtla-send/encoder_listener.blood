@@ -1,0 +1,73 @@
+/// The UDP port the encoder sends its SRT stream to.
+namespace srtla_send
+
+priv const ENCODER_LISTENER_LOG: str = "srtla_send::sender"
+
+pub linear struct EncoderListener { priv fd: std.os.Fd }
+
+/// Binds `address` and says so in the log.
+///
+/// A wildcard IPv6 address follows the system default, which on Linux and macOS takes IPv4 encoders too. Their
+/// addresses then look like `::ffff:a.b.c.d`.
+pub fn EncoderListener.open(
+    address: std.sys.SocketAddr,
+) -> EncoderListener needs { std.os.Libc, std.Log } fails { SocketFailure } {
+    let fd = try { bind_encoder_fd(address)? } catch {
+        std.os.Errno { code } => fail SocketFailure.step("bind local SRT UDP listener", code)
+    }
+    std.Log.log(.Info, ENCODER_LISTENER_LOG, "listening for SRT on ${address.text()}", [])
+    if address.ip() == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || address.ip() == .V6(std.sys.Ipv6Addr.UNSPECIFIED) {
+        let advice = "use --listen-addr 127.0.0.1 for an encoder on this device"
+        std.Log.log(.Info, ENCODER_LISTENER_LOG,
+            "the SRT listener accepts any interface; only the client pin guards it ($advice)", [])
+    }
+    EncoderListener { fd }
+}
+
+priv fn bind_encoder_fd(address: std.sys.SocketAddr) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = if address.is_v4() {
+        std.os.socket_of(std.os.SOCK_DGRAM)?
+    } else {
+        std.os.socket_of_v6(std.os.SOCK_DGRAM)?
+    }
+    let fd = std.os.from_raw(raw)
+    errdefer close_socket(move fd)
+    std.os.set_nonblocking(fd)?
+    std.os.bind(fd, address)?
+    fd
+}
+
+/// The port it listens on, for a listener opened on port 0.
+pub fn EncoderListener.port(l: EncoderListener) -> u16 needs { std.os.Libc } fails { SocketFailure } {
+    try { std.os.port_of(l.fd)? } catch { std.os.Errno { code } => fail .Os { code } }
+}
+
+/// Takes up to a batch of waiting datagrams and says how many. 0 means none waited.
+pub fn EncoderListener.receive(
+    l: EncoderListener, mut batch: ReceiveBatch,
+) -> u64 needs { NetSys } fails { SocketFailure } {
+    batch.fill(l.fd)?
+}
+
+/// Sends one datagram back to an encoder, waiting if the socket is full.
+pub fn EncoderListener.send_to(
+    l: EncoderListener, packet: [u8], client: std.sys.SocketAddr,
+) needs { std.os.Libc } fails { SocketFailure } {
+    send_datagram(l.fd, client, packet)?
+}
+
+pub fn EncoderListener.register(
+    l: EncoderListener, mut poller: std.sys.Poller,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, l.fd.borrow(), Source.Encoder.token(), std.sys.Interest.of(.Readable))?
+}
+
+/// Takes the socket off the poller, before `close`. Does nothing if it isn't on it.
+pub fn EncoderListener.deregister(l: EncoderListener, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.deregister_fd(mut poller, l.fd.borrow()) ?? ()
+}
+
+pub fn EncoderListener.close(move l: EncoderListener) needs { std.os.Libc } {
+    let EncoderListener { fd } = move l
+    close_socket(move fd)
+}

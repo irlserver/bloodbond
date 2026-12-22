@@ -1,0 +1,347 @@
+/// The program's one loop. It sleeps until a socket, a signal or a timer needs it.
+///
+/// Everything runs here on one thread, so nothing is locked and nothing waits for another task. Only
+/// name lookups happen elsewhere, because the system resolver can block for seconds.
+namespace srtla_send
+
+priv const TICK_MS: u64 = 1_000
+priv const TICKS_PER_STATUS: u64 = 30
+/// How long a packet may wait for its batch to fill.
+priv const FLUSH_INTERVAL_MS: u64 = 15
+/// How long a socket that reports an error is left alone.
+priv const RECEIVE_ERROR_PAUSE_MS: u64 = 100
+priv const UPLINK_LOG: str = "srtla_send::sender::uplink"
+
+pub bundle SenderIo = { UplinkIo, SideChannelIo, std.sys.Signals, std.sys.Clock }
+
+/// An uplink socket that is not read until `until_ms`, because it reported an error.
+@derive(Copy)
+priv struct Paused { generation: u64, until_ms: u64 }
+
+/// Everything the loop holds between two wakeups.
+priv linear struct Sender {
+    ips_file: str
+    /// The links to open once the receiver has been found. Until then only signals and the side
+    /// channels are served.
+    starting: Option<Vec<bond.UplinkEntry>>
+    uplinks: Uplinks
+    listener: EncoderListener
+    side: SideChannels
+    lookups: Lookups
+    signals: std.sys.SignalWatcher
+    shared: Shared
+    encoder: Encoder
+    batch: ReceiveBatch
+    weak: bond.WeakLinkFilter
+    congestion: bond.LinkCcController
+    rehome: RehomeGate
+    outage_since: Option<u64> = .None
+    reload: Reload = .Idle
+    paused: Vec<Paused> = []
+    next_tick_ms: u64
+    ticks_to_status: u64 = TICKS_PER_STATUS
+    /// When queued packets go out even if no batch is full. Unset while nothing is queued.
+    flush_at_ms: Option<u64> = .None
+    done: bool = false
+}
+
+/// Runs until SIGTERM or SIGINT, which both end the program normally.
+pub fn run_sender(startup: Startup) needs { SenderIo } fails { StartupFailure } {
+    let clock = Monotonic.start()
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { kind, path } => fail failed_to("open the poller", io_error_text(std.sys.IoError { kind, path }))
+    }
+    let side = SideChannels.open(startup, mut poller)
+    sender_log(
+        .Info
+        "starting srtla_send: local_srt_port=${startup.listen_port}, receiver=${startup.receiver_host}:${startup.receiver_port}, ips_file=${startup.ips_file}, mode=${startup.settings.mode.name()}"
+    )
+    let s = try { Sender.open(startup, move side, mut poller, clock)? } catch {
+        StartupFailure { reasons } => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail StartupFailure { reasons }
+        }
+    }
+    let ended = try s.run(mut poller, clock)
+    s.close(mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+    ended?
+}
+
+priv fn failed_to(what: str, why: str) -> StartupFailure {
+    StartupFailure { reasons: ["srtla_send failed", what.clone(), why.clone()] }
+}
+
+priv fn Sender.open(
+    startup: Startup, move side: SideChannels, mut poller: std.sys.Poller, clock: Monotonic,
+) -> Sender needs { SenderIo } fails { StartupFailure } {
+    errdefer side.close(mut poller)
+    // The encoder's port opens before anything slow: an encoder is often started at the same moment
+    // and does not retry, while finding the receiver can take seconds. It also keeps an uplink from
+    // being given this port by chance.
+    let listener = open_encoder_port(startup)?
+    errdefer listener.close()
+    let entries = try { read_uplinks(startup.ips_file)? } catch {
+        std.sys.IoError { kind, path } => {
+            fail failed_to("read IPs file", io_error_text(std.sys.IoError { kind, path }))
+        }
+        std.Malformed { .. } => fail failed_to("read IPs file", "stream did not contain valid UTF-8")
+    }
+    if std.Log.enabled(.Debug, SENDER_LOG) { sender_log(.Debug, "uplink IPs loaded: ${bond.describe_weights(entries)}") }
+    if entries.is_empty() {
+        fail StartupFailure { reasons: ["srtla_send failed", "no IPs in list: ${startup.ips_file}"] }
+    }
+
+    let lookups = try { Lookups.open(mut poller)? } catch { why => fail failed_to("open the resolver", why.text()) }
+    errdefer lookups.close(mut poller)
+    let signals = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
+        std.sys.IoError { kind, path } => fail failed_to("watch signals", io_error_text(std.sys.IoError { kind, path }))
+    }
+    errdefer { std.sys.Signals.close(move signals) ?? () }
+    try {
+        let .Some(fd) = std.sys.Signals.poll_fd(signals) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        std.sys.Poll.register_fd(mut poller, fd, Source.Signal.token(), std.sys.Interest.of(.Readable))?
+    } catch {
+        std.sys.IoError { kind, path } => fail failed_to("watch signals", io_error_text(std.sys.IoError { kind, path }))
+    }
+    let uplinks = Uplinks.new(startup.receiver_host, startup.receiver_port, random_id())
+    let now_ms = clock.now_ms()
+    lookups.start(startup.receiver_host, startup.receiver_port, .Startup, now_ms)
+    Sender {
+        ips_file: startup.ips_file.clone()
+        starting: .Some(move entries)
+        uplinks: move uplinks
+        listener: move listener
+        side: move side
+        lookups: move lookups
+        signals: move signals
+        shared: Shared { settings: startup.settings, stats: StatsSnapshot.new() }
+        encoder: Encoder.new()
+        batch: ReceiveBatch.new()
+        weak: bond.WeakLinkFilter.new()
+        congestion: bond.LinkCcController.new()
+        rehome: RehomeGate.new(startup.rehome)
+        next_tick_ms: 0
+    }
+}
+
+priv fn open_encoder_port(startup: Startup) -> EncoderListener needs { SenderIo } fails { StartupFailure } {
+    try { EncoderListener.open(std.sys.SocketAddr.from_ip(startup.listen_addr, startup.listen_port))? } catch {
+        why => {
+            let reasons: Vec<str> = ["srtla_send failed"]
+            for reason in why.reasons() { reasons.push(reason.clone()) }
+            fail StartupFailure { reasons }
+        }
+    }
+}
+
+priv fn Sender.close(move s: Sender, mut poller: std.sys.Poller) needs { SenderIo } {
+    let Sender { uplinks, listener, side, lookups, signals, .. } = move s
+    uplinks.close()
+    listener.close()
+    side.close(mut poller)
+    lookups.close(mut poller)
+    std.sys.Signals.close(move signals) ?? ()
+}
+
+priv fn Sender.run(mut s: Sender, mut poller: std.sys.Poller, clock: Monotonic) needs { SenderIo } fails { StartupFailure } {
+    let events: Vec<std.sys.PollEvent> = []
+    while !s.done {
+        let now_ms = clock.now_ms()
+        let timeout_ns: Option<u64> = match s.next_deadline() {
+            .Some(at) => .Some(at.saturating_sub(now_ms).saturating_mul(1_000_000))
+            .None => .None
+        }
+        try { let _ = std.sys.Poll.wait(mut poller, mut events, timeout_ns)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail failed_to("wait for events", io_error_text(std.sys.IoError { kind, path }))
+            }
+        }
+        for event in events {
+            if Source.from_token(event.token) is .Some(source) { s.wake(source, mut poller, clock) }
+        }
+        s.do_what_is_due(mut poller, clock)?
+    }
+}
+
+priv fn Sender.next_deadline(s: Sender) -> Option<u64> {
+    let at = earlier(s.side.next_deadline(), s.lookups.next_deadline())
+    if s.starting is .None { at = earlier(at, .Some(s.next_tick_ms)) }
+    for p in s.paused { at = earlier(at, .Some(p.until_ms)) }
+    earlier(at, s.flush_at_ms)
+}
+
+priv fn Sender.wake(mut s: Sender, source: Source, mut poller: std.sys.Poller, clock: Monotonic) needs { SenderIo } {
+    match source {
+        .Encoder => s.read_encoder(clock)
+        .Uplink { generation } => s.read_uplink(generation, mut poller, clock)
+        .Signal => s.read_signals()
+        // `do_what_is_due` asks for answers every time.
+        .Lookup => {}
+        _ => s.side.ready(source, mut poller, mut s.shared, clock.now_ms())
+    }
+}
+
+priv fn Sender.read_encoder(mut s: Sender, clock: Monotonic) needs { SenderIo } {
+    let n = try { s.listener.receive(mut s.batch)? } catch {
+        why => {
+            sender_log(.Warn, "error reading local SRT: ${why.text()}")
+            return
+        }
+    }
+    for i in 0..n {
+        s.encoder.packet_in(
+            mut s.uplinks
+            s.batch.packet(i)
+            s.batch.source(i)
+            s.shared.settings
+            s.shared.keyframe
+            clock.now_ms()
+        )
+    }
+}
+
+/// A wakeup for a socket that has been replaced since is for nobody.
+priv fn Sender.read_uplink(mut s: Sender, generation: u64, mut poller: std.sys.Poller, clock: Monotonic) needs { SenderIo } {
+    let .Some(i) = s.uplinks.index_of_socket(generation) else { return }
+    let n = try { s.uplinks.sockets[i].receive(mut s.batch)? } catch {
+        why => {
+            std.Log.log(.Warn, UPLINK_LOG, "${s.uplinks.links[i].label}: uplink recv error: ${why.text()}")
+            s.uplinks.sockets[i].pause(mut poller)
+            s.paused.push(Paused { generation, until_ms: clock.now_ms() + RECEIVE_ERROR_PAUSE_MS })
+            return
+        }
+    }
+    for k in 0..n {
+        s.encoder.packet_back(
+            mut s.uplinks, s.listener, i, s.batch.packet(k), mut s.shared.settings, clock.now_ms()
+        )
+    }
+}
+
+priv fn Sender.resume_paused(mut s: Sender, mut poller: std.sys.Poller, now_ms: u64) needs { SenderIo } {
+    let k: u64 = 0
+    while k < s.paused.len() {
+        let p = s.paused[k]
+        if p.until_ms > now_ms { k += 1; continue }
+        let _ = s.paused.try_remove(k)
+        let .Some(i) = s.uplinks.index_of_socket(p.generation) else { continue }
+        // Housekeeping rebuilds a link that stays silent, so a socket that cannot be watched again
+        // is not lost for good.
+        let _ = try s.uplinks.sockets[i].resume(mut poller)
+    }
+}
+
+priv fn Sender.read_signals(mut s: Sender) needs { SenderIo } {
+    loop {
+        let signal = try { std.sys.Signals.try_recv(s.signals)? } catch { std.sys.IoError { .. } => .None }
+        match signal {
+            .Some(.Hup) => {
+                if reread_uplinks(s.ips_file) is .Some(entries) { s.reload = .Queued { entries } }
+            }
+            .Some(.Term) => { sender_log(.Info, "received SIGTERM - shutting down"); s.done = true }
+            .Some(.Int) => { sender_log(.Info, "received SIGINT - shutting down"); s.done = true }
+            .Some(_) => {}
+            .None => return
+        }
+        if s.done { return }
+    }
+}
+
+priv fn Sender.do_what_is_due(mut s: Sender, mut poller: std.sys.Poller, clock: Monotonic) needs { SenderIo } fails { StartupFailure } {
+    if s.done { return }
+    let now_ms = clock.now_ms()
+    while s.lookups.finished(now_ms) is .Some(result) { s.use_answer(move result, mut poller, now_ms)? }
+    s.side.catch_up(mut poller, mut s.shared, now_ms)
+    if !s.paused.is_empty() { s.resume_paused(mut poller, now_ms) }
+    if s.starting is .None && now_ms >= s.next_tick_ms {
+        s.tick(mut poller, now_ms)
+        // Counted from when this tick ran, so a late one is not followed by a burst.
+        s.next_tick_ms = now_ms + TICK_MS
+    }
+    if s.flush_at_ms is .Some(at) && now_ms >= at {
+        s.uplinks.flush_all(now_ms)
+        for link in mut s.uplinks.links { link.expire_pending_naks(now_ms) }
+        s.flush_at_ms = .None
+    }
+    let waiting = s.uplinks.links.any({ l => l.needs_flush_timer() })
+    s.flush_at_ms = if waiting { .Some(s.flush_at_ms ?? now_ms + FLUSH_INTERVAL_MS) } else { .None }
+}
+
+priv fn Sender.use_answer(mut s: Sender, move result: LookupResult, mut poller: std.sys.Poller, now_ms: u64) needs { SenderIo } fails { StartupFailure } {
+    match result.purpose {
+        .Startup => s.start_streaming(move result, mut poller, now_ms)?
+        .Drift { pinned } => {
+            let LookupResult { addresses, .. } = move result
+            s.uplinks.note_drift_answer(pinned, addresses, now_ms)
+        }
+        .Rehome => {
+            let fresh = (move result).answer() ?? []
+            s.uplinks.finish_rehome(mut poller, mut s.rehome, mut s.outage_since, fresh, now_ms)
+        }
+        .Reload => {
+            let fresh = (move result).answer() ?? []
+            // A newer list may have been queued meanwhile. It is applied as a whole instead.
+            match std.mem.replace(mut s.reload, .Idle) {
+                .WaitingForLookup { joining } => s.uplinks.join(mut poller, joining, fresh, now_ms)
+                other => { s.reload = move other }
+            }
+        }
+    }
+}
+
+/// Opens the links once the receiver's name has been looked up. All of them use the one answer, so
+/// that they reach the same receiver.
+priv fn Sender.start_streaming(mut s: Sender, move result: LookupResult, mut poller: std.sys.Poller, now_ms: u64) needs { SenderIo } fails { StartupFailure } {
+    let LookupResult { host, addresses, .. } = move result
+    let found = match move addresses {
+        .Ok(found) => move found
+        .Err(why) => fail StartupFailure { reasons: ["srtla_send failed", "resolve receiver $host", "dns lookup", why.text()] }
+    }
+    let entries = std.mem.take(mut s.starting) ?? []
+    let _ = s.uplinks.add(mut poller, entries, found, now_ms)
+    if s.uplinks.links.is_empty() { fail StartupFailure { reasons: ["srtla_send failed", "no uplinks available"] } }
+    s.uplinks.start_probing(now_ms)
+    let watched = try s.listener.register(mut poller)
+    if watched is .Err { fail failed_to("bind local SRT UDP listener", "cannot watch the socket") }
+    s.next_tick_ms = now_ms + TICK_MS
+    s.keep_house(mut poller, now_ms)
+}
+
+priv fn Sender.keep_house(mut s: Sender, mut poller: std.sys.Poller, now_ms: u64) needs { SenderIo } {
+    s.uplinks.housekeeping(
+        mut poller
+        mut s.lookups
+        mut s.rehome
+        mut s.outage_since
+        s.shared.settings.mode.is_classic()
+        now_ms
+    )
+}
+
+/// The work of one second.
+priv fn Sender.tick(mut s: Sender, mut poller: std.sys.Poller, now_ms: u64) needs { SenderIo } {
+    s.keep_house(mut poller, now_ms)
+    let verdicts = s.weak.classify(s.uplinks.links, s.shared.settings.negotiated_latency_ms)
+    let caps = s.congestion.tick_all(s.uplinks.links, now_ms)
+    bond.apply_verdicts(mut s.uplinks.links, verdicts, caps)
+    s.shared.stats = StatsSnapshot.collect(s.uplinks.links, s.shared.settings, .Some(verdicts), .Some(caps), now_ms)
+    s.side.publish_stats(mut poller, s.shared.stats)
+
+    match std.mem.replace(mut s.reload, .Idle) {
+        .Queued { entries } => {
+            if s.uplinks.apply_list(mut poller, mut s.lookups, entries, now_ms) is .Some(joining) {
+                s.reload = .WaitingForLookup { joining }
+            }
+        }
+        other => { s.reload = move other }
+    }
+
+    s.ticks_to_status -= 1
+    if s.ticks_to_status == 0 {
+        s.ticks_to_status = TICKS_PER_STATUS
+        let last_sent: Vec<Option<u64>> = []
+        for i in 0..s.uplinks.sockets.len() { last_sent.push(s.uplinks.sockets[i].last_sent_ms) }
+        log_status(s.uplinks.links, last_sent, s.uplinks.last_selected, s.shared.settings, now_ms)
+    }
+}

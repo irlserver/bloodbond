@@ -1,0 +1,173 @@
+/// A deterministic network and receiver. Every number here has a twin in `rust/src/main.rs`, down to
+/// the order random numbers are drawn in.
+namespace oracle
+
+pub const START_MS: u64 = 1_000_000
+const RING: u64 = 8192
+const SEQ_MASK: u32 = 0x7fff_ffff
+
+pub struct Rng { state: u64 }
+
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ x << 13
+    x = x ^ x >> 7
+    x = x ^ x << 17
+    r.state = x
+    x
+}
+
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+pub enum Event {
+    Arrive { link: u64, seq: u32 }
+    SrtlaAck { link: u64, seqs: Vec<u32> }
+    SrtAck { link: u64, field: u32 }
+    /// `first` marks the copy that makes the encoder resend.
+    Nak { link: u64, seq: u32, first: bool }
+    Echo { link: u64, data: Vec<u8> }
+    Reg3 { link: u64 }
+}
+
+@derive(Copy)
+pub struct Path {
+    pub rtt: u64
+    pub loss: u64
+    pub us_per_packet: u64
+    pub next_free_us: u64 = 0
+    pub dead_from: u64
+    pub dead_to: u64
+    pub jitter: u64
+}
+
+pub fn Path.dead(p: Path, now: u64) -> bool { now >= p.dead_from && now < p.dead_to }
+
+pub struct Sim {
+    pub rng: Rng
+    pub links: Vec<bond.Link>
+    pub paths: Vec<Path>
+    pub ring: Vec<Vec<Event>>
+    pub tracker: bond.SequenceTracker
+    pub last: Option<u64> = .None
+    pub settings: bond.Settings
+    pub hash: u64 = 0xcbf2_9ce4_8422_2325
+    pub counts: Vec<u64>
+    pub dropped: u64 = 0
+    pub probes: u64 = 0
+    pub acks: Vec<Vec<u32>>
+}
+
+pub fn Sim.at(mut s: Sim, due: u64, move e: Event) { s.ring[due % RING].push(move e) }
+
+pub fn Sim.due(mut s: Sim, now: u64) -> Vec<Event> { std.mem.take(mut s.ring[now % RING]) }
+
+pub fn Sim.flush(mut s: Sim, i: u64, now: u64) needs { std.Log } {
+    let batch = s.links[i].take_batch(now)
+    let seqs = [wire.data_sequence(batch.packet(k)) ?? 0 for k in 0..batch.len()]
+    s.links[i].recycle_batch(move batch)
+    for seq in seqs {
+        let lost = s.rng.below(1000) < s.paths[i].loss
+        let jitter = s.rng.below(s.paths[i].jitter + 1)
+        let p = s.paths[i]
+        let start = std.num.max(p.next_free_us, now * 1000)
+        if start - now * 1000 > 800_000 { continue }
+        s.paths[i].next_free_us = start + p.us_per_packet
+        if lost || p.dead(now) { continue }
+        s.at((start + p.us_per_packet) / 1000 + p.rtt / 2 + 1 + jitter, .Arrive { link: i, seq })
+    }
+}
+
+pub fn Sim.forward(mut s: Sim, seq: u32, retransmit: bool, now: u64) needs { std.Log } {
+    let packet: [u8; 1316] = [0; 1316]
+    packet[0] = (seq >> 24).to_u8()
+    packet[1] = (seq >> 16).to_u8()
+    packet[2] = (seq >> 8).to_u8()
+    packet[3] = seq.to_u8()
+    if retransmit { packet[4] = 4 }
+    let chosen = bond.choose_link(mut s.links, s.last, now, s.settings, retransmit)
+    s.hash = (s.hash ^ (chosen ?? 255)).wrapping_mul(0x100_0000_01b3)
+    let .Some(to) = chosen else {
+        s.dropped += 1
+        return
+    }
+    s.counts[to] += 1
+    s.last = .Some(to)
+    let full = s.links[to].queue_data_packet(packet, .Some(seq), now)
+    s.tracker.insert(seq, s.links[to].conn_id, now)
+    if full {
+        for i in 0..s.links.len() {
+            if i != to && s.links[i].has_batch_work() { s.flush(i, now) }
+        }
+        s.flush(to, now)
+    }
+    for i in 0..s.links.len() {
+        if i == to { continue }
+        if s.links[i].maybe_queue_probe_packet(packet, seq, now) is .Some(full) {
+            s.probes += 1
+            if full { s.flush(i, now) }
+        }
+    }
+}
+
+/// The receiver: which packets of the stream it has, and which holes it has reported.
+pub struct Receiver {
+    first: u32
+    got: Vec<bool> = []
+    nak_at: Vec<u64> = []
+    pub next_wanted: u64 = 0
+    high: u64 = 0
+}
+
+fn Receiver.index(r: Receiver, seq: u32) -> u64 { (seq.wrapping_sub(r.first) & SEQ_MASK).to_u64() }
+
+fn Receiver.seq(r: Receiver, index: u64) -> u32 { r.first.wrapping_add(index.to_u32()) & SEQ_MASK }
+
+/// The sequence of the next packet the encoder makes.
+pub fn Receiver.expect(mut r: Receiver) -> u32 {
+    r.got.push(false)
+    r.nak_at.push(0)
+    r.seq(r.got.len() - 1)
+}
+
+fn Sim.report_loss(mut s: Sim, seq: u32, now: u64) {
+    for i in 0..s.links.len() {
+        let p = s.paths[i]
+        if !p.dead(now) { s.at(now + p.rtt / 2 + 1, .Nak { link: i, seq, first: i == 0 }) }
+    }
+}
+
+pub fn Receiver.arrived(mut r: Receiver, mut s: Sim, link: u64, seq: u32, now: u64) {
+    s.acks[link].push(seq)
+    if s.acks[link].len() == 10 {
+        let seqs = std.mem.take(mut s.acks[link])
+        let p = s.paths[link]
+        if !p.dead(now) { s.at(now + p.rtt / 2 + 1, .SrtlaAck { link, seqs: move seqs }) }
+    }
+    let i = r.index(seq)
+    r.got[i] = true
+    if i < r.high { return }
+    for hole in r.high..i {
+        if r.got[hole] { continue }
+        r.nak_at[hole] = now + 400
+        s.report_loss(r.seq(hole), now)
+    }
+    r.high = i + 1
+}
+
+/// Every 10 ms: acknowledges, gives up on old holes, and every 400 ms asks again for the others.
+pub fn Receiver.tick(mut r: Receiver, mut s: Sim, step: u64, now: u64) {
+    while r.next_wanted < r.high
+        && (r.got[r.next_wanted] || r.nak_at[r.next_wanted] != 0 && now > r.nak_at[r.next_wanted] + 2600) {
+        r.next_wanted += 1
+    }
+    if r.next_wanted > 0 {
+        for i in 0..s.links.len() {
+            let p = s.paths[i]
+            if !p.dead(now) { s.at(now + p.rtt / 2 + 1, .SrtAck { link: i, field: r.seq(r.next_wanted) }) }
+        }
+    }
+    if step % 400 != 0 { return }
+    for hole in r.next_wanted..std.num.min(r.high, r.next_wanted + 40) {
+        if !r.got[hole] && r.nak_at[hole] != 0 && now >= r.nak_at[hole] { s.report_loss(r.seq(hole), now) }
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "oracle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+srtla-core = { path = "../../../srtla_send/crates/srtla-core", features = ["test-internals"] }
+srtla_send = { path = "../../../srtla_send" }

@@ -1,0 +1,57 @@
+/// Which source the local SRT port treats as the encoder.
+///
+/// The port listens on every interface, so any host can send to it. Without a pin, one stray packet
+/// would move the return path away from the real encoder.
+namespace bond
+
+/// Shortest gap between two log lines about dropped packets.
+priv const CLIENT_DROP_LOG_INTERVAL_MS: u64 = 10_000
+/// How long the encoder must be silent before a new session from elsewhere replaces it. A caller
+/// repeats its request every 250 ms, so an encoder that reconnects is followed after about a second,
+/// while a forged request during a live stream is dropped.
+priv const CLIENT_RELEASE_SILENCE_MS: u64 = 1_000
+
+pub struct ClientPin {
+    priv pinned: Option<std.sys.SocketAddr> = .None
+    priv last_seen_ms: u64 = 0
+    priv dropped: u64 = 0
+    priv last_drop_log_ms: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClientVerdict {
+    /// Forward the packet. `repinned` says it moved the pin from one source to another.
+    Accept { repinned: bool }
+    Drop
+}
+
+pub fn ClientPin.new() -> ClientPin { ClientPin {} }
+
+/// The encoder's address, once it has sent something.
+pub fn ClientPin.addr(p: ClientPin) -> Option<std.sys.SocketAddr> { p.pinned }
+
+/// Decides whether a packet from `src` reaches the bond. `starts_session` is whether the packet asks
+/// for a new SRT session.
+///
+/// The first source is adopted whatever it sends, because after a restart mid-stream the encoder only
+/// sends a new handshake once its own timeout has passed. From then on another source takes over only
+/// by starting a session after the encoder has gone quiet. The caller resets every link's ACK state
+/// when the pin moves, so one forged packet must not be able to do it.
+pub fn ClientPin.admit(mut p: ClientPin, src: std.sys.SocketAddr, starts_session: bool, now_ms: u64) -> ClientVerdict {
+    let repinned = p.pinned is .Some(pinned) && pinned != src
+    if repinned && !(starts_session && now_ms.saturating_sub(p.last_seen_ms) >= CLIENT_RELEASE_SILENCE_MS) {
+        p.dropped += 1
+        return .Drop
+    }
+    p.pinned = .Some(src)
+    p.last_seen_ms = now_ms
+    .Accept { repinned }
+}
+
+/// How many packets have been dropped in total, when it is time to log it again.
+pub fn ClientPin.should_log_drop(mut p: ClientPin, now_ms: u64) -> Option<u64> {
+    let logged_lately = p.last_drop_log_ms is .Some(last) && now_ms.saturating_sub(last) < CLIENT_DROP_LOG_INTERVAL_MS
+    if logged_lately { return .None }
+    p.last_drop_log_ms = .Some(now_ms)
+    .Some(p.dropped)
+}

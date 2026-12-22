@@ -1,0 +1,672 @@
+/// Holding a link out while its deliveries go unproven, and letting it back in.
+namespace bond
+
+const GATE_T0: u64 = 1_000_000
+/// How long proof has to last before a link without a round trip estimate rejoins.
+const GATE_DWELL_MS: u64 = STALL_ACK_STALE_MS * STALL_REJOIN_DWELL_MULT
+
+/// Loads the link just enough to count as stalled, with proof that is too old. Its backlog is still
+/// smaller than that of a busy link, so only the guard can make another link win.
+fn gate_stall(mut l: Link, now_ms: u64) {
+    l.in_flight_packets = STALL_MIN_IN_FLIGHT_PACKETS
+    l.last_ack_or_rtt_sample_ms = now_ms - STALL_ACK_STALE_MS - 1_000
+}
+
+fn gate_busy(mut l: Link, now_ms: u64) {
+    l.in_flight_packets = STALL_MIN_IN_FLIGHT_PACKETS * 2
+    l.last_ack_or_rtt_sample_ms = now_ms
+}
+
+/// The first link stalled, the second busy and healthy.
+fn gate_stalled_and_busy() -> Vec<Link> {
+    let links = test_links(2, GATE_T0)
+    gate_stall(mut links[0], GATE_T0)
+    gate_busy(mut links[1], GATE_T0)
+    links
+}
+
+fn gate_select(mut links: [Link], now_ms: u64) -> Option<u64> needs { std.Log } {
+    select_connection_idx(mut links, .None, now_ms, Settings {})
+}
+
+/// Selects while the second link is busy and has just been heard from.
+fn gate_select_beside_busy(mut links: [Link], now_ms: u64) needs { std.Log } {
+    gate_busy(mut links[1], now_ms)
+    links[1].last_received = .Some(now_ms)
+    let _ = gate_select(mut links, now_ms)
+}
+
+fn gate_latch(mut l: Link, now_ms: u64) needs { std.Log } {
+    l.update_stall_latch(now_ms, STALL_MIN_IN_FLIGHT_PACKETS, STALL_ACK_STALE_MS)
+}
+
+/// The same with proof that arrived this instant.
+fn gate_latch_proven(mut l: Link, now_ms: u64) needs { std.Log } {
+    l.last_ack_or_rtt_sample_ms = now_ms
+    gate_latch(mut l, now_ms)
+}
+
+fn gate_is_stalled(l: Link, now_ms: u64) -> bool {
+    l.is_stalled(now_ms, STALL_MIN_IN_FLIGHT_PACKETS, STALL_ACK_STALE_MS)
+}
+
+/// Stalls the link, then proves delivery every 100 ms until it rejoins. Returns when it did, or 0 if
+/// it was still out after `limit_ms`.
+fn gate_cycle(mut l: Link, start_ms: u64, limit_ms: u64) -> u64 needs { std.Log } {
+    gate_stall(mut l, start_ms)
+    gate_latch(mut l, start_ms)
+    if !l.stall_latched() { return 0 }
+    l.in_flight_packets = 0
+    let t = start_ms
+    while t <= start_ms + limit_ms {
+        t += 100
+        gate_latch_proven(mut l, t)
+        if !l.stall_latched() { return t }
+    }
+    0
+}
+
+/// Settles every round trip estimate of the link on `rtt_ms`.
+fn gate_set_rtt(mut l: Link, rtt_ms: u64, now_ms: u64) {
+    for i in 0..16u64 { l.rtt.update_estimate(rtt_ms, now_ms + i) }
+}
+
+/// Proves both links every 100 ms for `for_ms`, and returns whether the first one rejoined.
+fn gate_rejoins(mut links: [Link], from_ms: u64, for_ms: u64, s: Settings) -> bool needs { std.Log } {
+    let t = from_ms
+    while t <= from_ms + for_ms {
+        t += 100
+        for l in mut links { l.last_ack_or_rtt_sample_ms = t }
+        select_connection_idx(mut links, .None, t, s)
+        if !links[0].stall_latched() { return true }
+    }
+    false
+}
+
+/// Whether a stalled link of this round trip rejoins within three dwells when the far end holds
+/// packets for `buffer_ms`.
+fn gate_rejoins_at(rtt_ms: u64, buffer_ms: u32) -> bool needs { std.Log } {
+    let s = Settings { negotiated_latency_ms: buffer_ms }
+    let links = gate_stalled_and_busy()
+    gate_set_rtt(mut links[0], rtt_ms, GATE_T0)
+    select_connection_idx(mut links, .None, GATE_T0, s)
+    if !links[0].stall_latched() { return false }
+    links[0].in_flight_packets = 0
+    gate_rejoins(mut links, GATE_T0, GATE_DWELL_MS * 3, s)
+}
+
+/// An SRT data packet of 16 bytes.
+fn numbered_packet(seq: u32) -> [u8; 16] {
+    let p: [u8; 16] = [0; 16]
+    p[0] = (seq >> 24).to_u8()
+    p[1] = (seq >> 16).to_u8()
+    p[2] = (seq >> 8).to_u8()
+    p[3] = seq.to_u8()
+    p
+}
+
+/// Sends `count` packets on the link.
+fn gate_send(mut l: Link, first: u32, count: u32, now_ms: u64) needs { std.Log } {
+    for seq in first..first + count { l.queue_data_packet(numbered_packet(seq), .Some(seq), now_ms) }
+    let _ = l.take_batch(now_ms)
+}
+
+/// The same, after which an ACK over another link clears them from the log. The link still owes proof
+/// for them but has no backlog.
+fn gate_send_drained(mut l: Link, first: u32, count: u32, now_ms: u64) needs { std.Log } {
+    gate_send(mut l, first, count, now_ms)
+    l.handle_srt_ack((first + count - 1).cast_signed(), now_ms, false)
+}
+
+test "a stalled link is passed over in both modes and stays connected" {
+    provide { std.Log.Null } {
+        for mode in [Mode.Enhanced, .Classic] {
+            let links = gate_stalled_and_busy()
+            assert select_connection_idx(mut links, .None, GATE_T0, Settings { mode }) == .Some(1)
+            assert links[0].stall_gated && links[0].connected
+            assert links[0].last_received == .Some(GATE_T0) && !links[0].is_timed_out(GATE_T0)
+        }
+    }
+}
+
+test "with the guard off the stalled link wins on its score" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        let off = Settings { mode: .Classic, quality_enabled: false, stall_deselect: false }
+        assert select_connection_idx(mut links, .None, GATE_T0, off) == .Some(0)
+        assert !links[0].stall_gated
+    }
+}
+
+test "turning the guard off lets a held link go" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        gate_select(mut links, GATE_T0)
+        assert links[0].stall_latched()
+        select_connection_idx(mut links, .None, GATE_T0, Settings { stall_deselect: false })
+        assert !links[0].stall_gated && !links[0].stall_latched()
+    }
+}
+
+test "when every link is stalled one of them still carries" {
+    provide { std.Log.Null } {
+        let links = test_links(3, GATE_T0)
+        for l in mut links { gate_stall(mut l, GATE_T0) }
+        assert gate_select(mut links, GATE_T0) is .Some(_)
+    }
+}
+
+test "only a loaded link with old proof is stalled" {
+    provide { std.Log.Null } {
+        let links = test_links(2, GATE_T0)
+        gate_stall(mut links[0], GATE_T0)
+        assert gate_is_stalled(links[0], GATE_T0)
+        links[0].last_ack_or_rtt_sample_ms = GATE_T0
+        assert !gate_is_stalled(links[0], GATE_T0)
+        gate_stall(mut links[0], GATE_T0)
+        links[0].in_flight_packets = STALL_MIN_IN_FLIGHT_PACKETS - 1
+        assert !gate_is_stalled(links[0], GATE_T0)
+
+        links[0].in_flight_packets = STALL_MIN_IN_FLIGHT_PACKETS + 8
+        links[0].last_ack_or_rtt_sample_ms = 0
+        links[1].in_flight_packets = 4
+        assert !gate_is_stalled(links[0], GATE_T0)
+        gate_select(mut links, GATE_T0)
+        assert !links[0].stall_gated
+    }
+}
+
+test "a held link rejoins only after proof that lasts" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        gate_stall(mut l, GATE_T0)
+        gate_latch(mut l, GATE_T0)
+        assert l.stall_latched() && l.stall_gate_events == 1
+        l.in_flight_packets = 0
+        gate_latch_proven(mut l, GATE_T0)
+        assert l.stall_latched()
+        gate_latch_proven(mut l, GATE_T0 + GATE_DWELL_MS / 2)
+        assert l.stall_latched()
+        gate_latch_proven(mut l, GATE_T0 + GATE_DWELL_MS)
+        assert !l.stall_latched() && l.stall_gate_events == 1
+    }
+}
+
+test "a gap in the proof starts the wait over" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        gate_stall(mut l, GATE_T0)
+        gate_latch(mut l, GATE_T0)
+        l.in_flight_packets = 0
+        gate_latch_proven(mut l, GATE_T0 + 100)
+        gate_latch(mut l, GATE_T0 + 100 + STALL_ACK_STALE_MS)
+        assert l.stall_latched()
+        let restart = GATE_T0 + 200 + STALL_ACK_STALE_MS
+        gate_latch_proven(mut l, restart)
+        gate_latch_proven(mut l, restart + GATE_DWELL_MS - 1)
+        assert l.stall_latched()
+        gate_latch_proven(mut l, restart + GATE_DWELL_MS)
+        assert !l.stall_latched()
+    }
+}
+
+test "each rejoin that does not last doubles the next wait" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        let first = gate_cycle(mut l, GATE_T0, GATE_DWELL_MS * 4)
+        assert first > GATE_T0 && first - GATE_T0 <= GATE_DWELL_MS + 200
+        assert l.stall_rejoin_backoff == 1
+        let second = gate_cycle(mut l, first + 100, GATE_DWELL_MS * 8)
+        assert l.stall_rejoin_backoff == 2 && second > first + GATE_DWELL_MS
+        // Only the wait grows. The share still ramps up over one plain dwell.
+        assert l.is_rejoin_ramping(second + GATE_DWELL_MS - 100)
+        assert !l.is_rejoin_ramping(second + GATE_DWELL_MS)
+        let third = gate_cycle(mut l, second + 100, GATE_DWELL_MS * 16)
+        assert l.stall_rejoin_backoff == 4 && third > second + 2 * GATE_DWELL_MS
+    }
+}
+
+test "a rejoin that lasts brings the wait back to normal" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        let first = gate_cycle(mut l, GATE_T0, GATE_DWELL_MS * 4)
+        let second = gate_cycle(mut l, first + 100, GATE_DWELL_MS * 8)
+        assert l.stall_rejoin_backoff == 2
+        let late = second + STALL_ACK_STALE_MS * STALL_REJOIN_PROBATION_MULT + 1_000
+        let third = gate_cycle(mut l, late, GATE_DWELL_MS * 4)
+        assert l.stall_rejoin_backoff == 1
+        assert third > late && third - late <= GATE_DWELL_MS + 200
+    }
+}
+
+test "the wait stops growing at its limit and the link still rejoins" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        let t = GATE_T0
+        for _ in 0..8u64 {
+            t = gate_cycle(mut l, t + 100, GATE_DWELL_MS * 64)
+            assert t > 0
+        }
+        assert l.stall_rejoin_backoff == STALL_REJOIN_BACKOFF_MAX
+    }
+}
+
+test "keepalive echoes alone let a fast link rejoin" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        gate_set_rtt(mut l, 20, GATE_T0)
+        assert l.effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_STALE_FLOOR_MS
+        gate_stall(mut l, GATE_T0)
+        gate_latch(mut l, GATE_T0)
+        assert l.stall_latched()
+        l.in_flight_packets = 0
+
+        // Keepalives leave a few milliseconds late and their round trips vary, so that consecutive
+        // echoes are not exactly a second apart.
+        let next_keepalive = GATE_T0
+        let echo: Vec<u8> = []
+        let echo_at: u64 = 0
+        let count: u64 = 0
+        let t = GATE_T0
+        while l.stall_latched() && t <= GATE_T0 + STALL_STALE_FLOOR_MS * STALL_REJOIN_DWELL_MULT * 3 {
+            t += 1
+            if t >= next_keepalive {
+                let sent = t + count % 3 * 4
+                echo = l.keepalive_packet(sent)
+                echo_at = sent + 20 + count % 2 * 3
+                next_keepalive += 1_000
+                count += 1
+            }
+            if echo_at != 0 && t >= echo_at {
+                l.handle_keepalive_echo(echo, t)
+                echo_at = 0
+            }
+            gate_latch(mut l, t)
+        }
+        assert !l.stall_latched()
+    }
+}
+
+test "proof counts only when the link is fast enough for the far end's buffer" {
+    provide { std.Log.Null } {
+        assert !gate_rejoins_at(2_000, 500)
+        assert gate_rejoins_at(2_000, 4_000)
+        assert gate_rejoins_at(2_000, 0)
+    }
+}
+
+test "a link that speeds up again is let in" {
+    provide { std.Log.Null } {
+        let s = Settings { negotiated_latency_ms: 500 }
+        let links = gate_stalled_and_busy()
+        gate_set_rtt(mut links[0], 2_000, GATE_T0)
+        select_connection_idx(mut links, .None, GATE_T0, s)
+        assert links[0].stall_latched()
+        links[0].in_flight_packets = 0
+        assert !gate_rejoins(mut links, GATE_T0, GATE_DWELL_MS * 2, s)
+        let cleared = GATE_T0 + GATE_DWELL_MS * 2
+        gate_set_rtt(mut links[0], 200, cleared)
+        assert gate_rejoins(mut links, cleared, GATE_DWELL_MS * 3, s)
+    }
+}
+
+test "half the round trip has to fit the buffer" {
+    assert delivery_proof_is_timely(2_000.0, 1_000)
+    assert !delivery_proof_is_timely(2_002.0, 1_000)
+    assert delivery_proof_is_timely(9_999.0, 0)
+    assert delivery_proof_is_timely(0.0, 10)
+}
+
+test "one ACK that a pause held up does not keep a fast link out" {
+    provide { std.Log.Null } {
+        let s = Settings { negotiated_latency_ms: 260 }
+        let links = test_links(2, GATE_T0)
+        for i in 0..16u64 { links[0].rtt.update_estimate(80, GATE_T0 + i * 100) }
+        links[0].rtt.update_estimate(1_500, GATE_T0 + 1_700)
+        assert links[0].get_smooth_rtt_ms() / 2.0 > 260.0
+        assert links[0].rtt.rejoin_rtt_ms() <= 81.0
+
+        let now = GATE_T0 + 1_800
+        gate_stall(mut links[0], now)
+        gate_busy(mut links[1], now)
+        select_connection_idx(mut links, .None, now, s)
+        assert links[0].stall_latched()
+        links[0].in_flight_packets = 0
+        assert gate_rejoins(mut links, now, GATE_DWELL_MS * 3, s)
+    }
+}
+
+test "a link that is always slow is judged by its slow round trip" {
+    let l = test_link(GATE_T0)
+    for i in 0..16u64 { l.rtt.update_estimate(900, GATE_T0 + i * 100) }
+    assert !delivery_proof_is_timely(l.rtt.rejoin_rtt_ms(), 260)
+}
+
+test "a backlog that others drained is no reason to let a link back" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        gate_select(mut links, GATE_T0)
+        links[0].in_flight_packets = 0
+        let later = GATE_T0 + 4_000
+        for l in mut links { l.last_received = .Some(later) }
+        links[1].last_ack_or_rtt_sample_ms = later
+        assert gate_select(mut links, later) == .Some(1)
+        assert !gate_is_stalled(links[0], later) && links[0].stall_gated
+    }
+}
+
+/// Takes the first link through being held and released, and returns when it was released. It is then
+/// empty, and the second link carries the stream.
+fn gate_then_release(mut links: [Link]) -> u64 needs { std.Log } {
+    let start = GATE_T0 + 100
+    let released = start + GATE_DWELL_MS
+    gate_select(mut links, GATE_T0)
+    links[0].in_flight_packets = 0
+    for t in [start, released] {
+        for l in mut links {
+            l.last_received = .Some(t)
+            l.last_ack_or_rtt_sample_ms = t
+        }
+        gate_select(mut links, t)
+    }
+    released
+}
+
+/// Routes 60 packets on score alone and returns how many each link got.
+fn gate_route(mut links: [Link], now_ms: u64) -> [u64; 2] needs { std.Log } {
+    let counts: [u64; 2] = [0; 2]
+    for _ in 0..60u64 {
+        let .Some(i) = gate_select(mut links, now_ms) else { continue }
+        counts[i] = counts[i] + 1
+        links[i].in_flight_packets += 1
+    }
+    counts
+}
+
+test "a link that rejoins ramps its share up instead of taking the stream" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        let released = gate_then_release(mut links)
+        assert !links[0].stall_latched() && links[0].is_rejoin_ramping(released)
+        let ramping = gate_route(mut links, released)
+        assert ramping[0] > 0 && ramping[0] < ramping[1] && ramping[0] + ramping[1] == 60
+
+        let done = released + GATE_DWELL_MS
+        for l in mut links {
+            l.last_received = .Some(done)
+            l.last_ack_or_rtt_sample_ms = done
+        }
+        assert !links[0].is_rejoin_ramping(done)
+        links[0].in_flight_packets = 0
+        links[1].in_flight_packets = STALL_MIN_IN_FLIGHT_PACKETS * 2
+        let ramped = gate_route(mut links, done)
+        assert ramped[0] > ramped[1] && ramped[0] + ramped[1] == 60
+    }
+}
+
+/// A link whose smoothed round trip is exactly `rtt_ms`.
+fn gate_link_with_rtt(rtt_ms: f64) -> Link {
+    let l = test_link(GATE_T0)
+    l.rtt.kalman_rtt.update(rtt_ms)
+    l
+}
+
+test "how old proof may get follows the round trip between bounds" {
+    assert test_link(GATE_T0).effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_ACK_STALE_MS
+    assert gate_link_with_rtt(50.0).effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_STALE_FLOOR_MS
+    assert gate_link_with_rtt(400.0).effective_stall_stale_ms(STALL_ACK_STALE_MS) == 1_600
+    assert gate_link_with_rtt(2_000.0).effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_ACK_STALE_MS
+}
+
+test "how long a loaded link may be silent follows the round trip between bounds" {
+    assert test_link(GATE_T0).silence_pull_window_ms(STALL_ACK_STALE_MS) == SILENCE_PULL_FLOOR_MS
+    assert gate_link_with_rtt(50.0).silence_pull_window_ms(STALL_ACK_STALE_MS) == SILENCE_PULL_FLOOR_MS
+    assert gate_link_with_rtt(300.0).silence_pull_window_ms(STALL_ACK_STALE_MS) == 600
+    assert gate_link_with_rtt(2_000.0).silence_pull_window_ms(STALL_ACK_STALE_MS) == STALL_ACK_STALE_MS
+}
+
+test "one packet in a hundred is due as a probe" {
+    let l = test_link(GATE_T0)
+    let due: u64 = 0
+    for _ in 0..STALL_PROBE_ONE_IN_N * 3 { if l.stall_probe_due() { due += 1 } }
+    assert due == 3
+}
+
+test "a held link carries when the last healthy one is gone, and is counted once" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        gate_select(mut links, GATE_T0)
+        assert links[0].stall_gated && links[0].stall_gate_events == 1
+        links[1].last_received = .Some(GATE_T0 - 6_000)
+        for _ in 0..6u64 { assert gate_select(mut links, GATE_T0) == .Some(0) }
+        assert !links[0].stall_gated && links[0].stall_latched()
+        assert links[0].stall_gate_events == 1
+    }
+}
+
+test "a link over its in-flight cap carries when the only other one is held" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        links[1].cc_target_bps = 100_000
+        assert in_flight_cap_exceeded(links[1])
+        assert gate_select(mut links, GATE_T0) == .Some(1)
+        assert links[0].stall_gated
+    }
+}
+
+test "a loaded link that goes quiet is pulled until it speaks" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        links[0].last_ack_or_rtt_sample_ms = GATE_T0
+        for pulls in 1..=2u64 {
+            links[0].last_received = .Some(GATE_T0 - 300)
+            gate_select(mut links, GATE_T0)
+            assert links[0].stall_gated && !links[0].stall_latched() && links[0].silence_pulls == pulls
+            links[0].last_received = .Some(GATE_T0)
+            gate_select(mut links, GATE_T0)
+            assert !links[0].stall_gated
+        }
+    }
+}
+
+test "an idle link may be quiet between keepalives" {
+    provide { std.Log.Null } {
+        let links = test_links(2, GATE_T0)
+        links[0].last_received = .Some(GATE_T0 - 900)
+        gate_busy(mut links[1], GATE_T0)
+        gate_select(mut links, GATE_T0)
+        assert !links[0].stall_gated && links[0].silence_pulls == 0
+    }
+}
+
+test "a pulled link stays out while its backlog drains, and is latched when the silence lasts" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        links[0].last_received = .Some(GATE_T0 - 300)
+        links[0].last_ack_or_rtt_sample_ms = GATE_T0 - 300
+        gate_select(mut links, GATE_T0)
+        assert links[0].stall_gated && !links[0].stall_latched()
+
+        links[0].in_flight_packets = 0
+        gate_select_beside_busy(mut links, GATE_T0 + 500)
+        assert links[0].stall_gated && !links[0].stall_latched()
+
+        let late = GATE_T0 + STALL_ACK_STALE_MS
+        gate_select_beside_busy(mut links, late)
+        assert links[0].stall_latched() && links[0].stall_gate_events == 1
+
+        // One packet no longer brings it back.
+        links[0].last_received = .Some(late)
+        links[0].last_ack_or_rtt_sample_ms = late
+        gate_select_beside_busy(mut links, late)
+        assert links[0].stall_gated
+    }
+}
+
+test "a dead link stalls even when others drain its backlog" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        gate_send(mut links[0], 100, STALL_MIN_UNPROVEN_SENDS, GATE_T0 - 1_000)
+        for seq in 100..110i32 { links[0].handle_nak(seq, false, GATE_T0) }
+        links[0].handle_srt_ack(149, GATE_T0, false)
+        assert links[0].in_flight_packets == 0
+        assert gate_select(mut links, GATE_T0) == .Some(1)
+        assert links[0].stall_gated && links[0].stall_latched()
+    }
+}
+
+test "sends without proof outlast one late keepalive echo but not a missing one" {
+    provide { std.Log.Null } {
+        for (stale_ms, sent_ago) in [(STALL_ACK_STALE_MS, 1_000u64), (750, 1_400)] {
+            let s = Settings { stall_ack_stale_ms: stale_ms }
+            let links = test_links(2, GATE_T0)
+            links[0].rtt.update_estimate(7, GATE_T0)
+            gate_send_drained(mut links[0], 100, STALL_MIN_UNPROVEN_SENDS, GATE_T0 - sent_ago)
+            assert links[0].in_flight_packets == 0
+            gate_busy(mut links[1], GATE_T0)
+            for age_ms in [1_000u64, 1_100] {
+                links[0].last_ack_or_rtt_sample_ms = GATE_T0 - age_ms
+                select_connection_idx(mut links, .None, GATE_T0, s)
+                assert !links[0].stall_gated
+            }
+            links[0].last_ack_or_rtt_sample_ms = GATE_T0 - STALL_UNPROVEN_STALE_FLOOR_MS
+            select_connection_idx(mut links, .None, GATE_T0, s)
+            assert links[0].stall_gated
+        }
+    }
+}
+
+test "a pull for sends without proof ends with the next echo and does not latch early" {
+    provide { std.Log.Null } {
+        let links = test_links(2, GATE_T0)
+        links[0].rtt.update_estimate(20, GATE_T0)
+        links[0].last_ack_or_rtt_sample_ms = GATE_T0
+        for i in 0..STALL_MIN_UNPROVEN_SENDS {
+            gate_send(mut links[0], 100 + i, 1, GATE_T0 + (i * 120 / STALL_MIN_UNPROVEN_SENDS).to_u64())
+        }
+        links[0].handle_srt_ack(149, GATE_T0 + 140, false)
+        links[0].last_received = .Some(GATE_T0 + 140)
+        assert links[0].in_flight_packets == 0
+
+        gate_select_beside_busy(mut links, GATE_T0 + 400)
+        assert links[0].stall_gated && links[0].silence_pulls == 1
+        gate_select_beside_busy(mut links, GATE_T0 + 1_000)
+        assert !links[0].stall_latched()
+
+        let keepalive = links[0].keepalive_packet(GATE_T0 + 1_080)
+        links[0].handle_keepalive_echo(keepalive, GATE_T0 + 1_100)
+        links[0].last_received = .Some(GATE_T0 + 1_100)
+        gate_select_beside_busy(mut links, GATE_T0 + 1_100)
+        assert !links[0].stall_gated && links[0].stall_gate_events == 0 && links[0].silence_pulls == 1
+    }
+}
+
+test "a pull for a full backlog latches on the round trip's window after it drains" {
+    provide { std.Log.Null } {
+        let links = test_links(2, GATE_T0)
+        links[0].rtt.update_estimate(20, GATE_T0)
+        links[0].last_ack_or_rtt_sample_ms = GATE_T0
+        gate_send(mut links[0], 100, 32, GATE_T0)
+        assert links[0].in_flight_packets == STALL_MIN_IN_FLIGHT_PACKETS
+        gate_select_beside_busy(mut links, GATE_T0 + 300)
+        assert links[0].stall_gated
+        links[0].handle_srt_ack(131, GATE_T0 + 500, false)
+        gate_select_beside_busy(mut links, GATE_T0 + 1_000)
+        assert links[0].stall_latched()
+    }
+}
+
+test "a burst on a quiet link gets a round trip to be answered" {
+    provide { std.Log.Null } {
+        let links = test_links(2, GATE_T0)
+        links[0].rtt.update_estimate(50, GATE_T0 - 2_000)
+        links[0].last_ack_or_rtt_sample_ms = GATE_T0 - 1_600
+        gate_send_drained(mut links[0], 100, STALL_MIN_UNPROVEN_SENDS, GATE_T0)
+        links[0].last_received = .Some(GATE_T0 + 1)
+        gate_select_beside_busy(mut links, GATE_T0 + 1)
+        assert !links[0].stall_gated
+        let answered = GATE_T0 + links[0].get_smooth_rtt_ms().to_u64() * STALL_UNPROVEN_FEEDBACK_RTT_MULT + 1
+        links[0].last_received = .Some(answered)
+        gate_select_beside_busy(mut links, answered)
+        assert links[0].stall_latched()
+    }
+}
+
+test "one send short of the limit does not stall a link" {
+    provide { std.Log.Null } {
+        let links = gate_stalled_and_busy()
+        gate_send_drained(mut links[0], 100, STALL_MIN_UNPROVEN_SENDS - 1, GATE_T0 - 1_000)
+        gate_select(mut links, GATE_T0)
+        assert !links[0].stall_gated && links[0].stall_gate_events == 0
+    }
+}
+
+test "only proof of delivery clears the count of unproven sends" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        gate_send(mut l, 100, STALL_MIN_UNPROVEN_SENDS, GATE_T0 - 1_000)
+        let keepalive = l.keepalive_packet(GATE_T0)
+        l.handle_keepalive_echo(keepalive, GATE_T0 + 5)
+        assert l.unproven_sends == 0
+
+        gate_send(mut l, 200, STALL_MIN_UNPROVEN_SENDS, GATE_T0)
+        assert l.handle_srtla_ack_specific(210, false, GATE_T0 + 5)
+        assert l.unproven_sends == 0
+
+        gate_send(mut l, 300, STALL_MIN_UNPROVEN_SENDS, GATE_T0)
+        l.handle_nak(300, false, GATE_T0)
+        l.handle_srt_ack(305, GATE_T0, true)
+        assert l.handle_srtla_ack_foreign(310)
+        assert l.unproven_sends == STALL_MIN_UNPROVEN_SENDS
+    }
+}
+
+test "probes and sends from before a reset are not owed any proof" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        for seq in 0..100u32 { l.queue_probe_packet(numbered_packet(seq), seq, GATE_T0) }
+        l.take_batch(GATE_T0)
+        assert l.unproven_sends == 0
+
+        gate_send(mut l, 0, 50, GATE_T0)
+        assert l.unproven_sends == 50
+        l.mark_for_recovery()
+        assert l.unproven_sends == 0
+    }
+}
+
+test "packets sent before registration do not get the new link pulled" {
+    provide { std.Log.Null } {
+        let links = test_links(2, GATE_T0)
+        gate_send(mut links[0], 100, STALL_MIN_UNPROVEN_SENDS, GATE_T0 - 1_000)
+        links[0].clear_pre_registration_state(GATE_T0 - 500)
+        assert links[0].unproven_sends == 0
+        links[0].last_received = .Some(GATE_T0 - 251)
+        gate_select_beside_busy(mut links, GATE_T0)
+        assert links[0].silence_pulls == 0 && !links[0].stall_gated
+    }
+}
+
+test "a silent link that owes proof is pulled without any backlog" {
+    provide { std.Log.Null } {
+        let links = test_links(2, GATE_T0)
+        links[0].last_ack_or_rtt_sample_ms = GATE_T0
+        links[0].last_received = .Some(GATE_T0 - 300)
+        gate_send(mut links[0], 100, STALL_MIN_UNPROVEN_SENDS, GATE_T0 - 1_000)
+        for seq in 100..150i32 { links[0].handle_nak(seq, false, GATE_T0) }
+        assert links[0].in_flight_packets == 0
+        gate_select_beside_busy(mut links, GATE_T0)
+        assert links[0].stall_gated && links[0].silence_pulls == 1
+    }
+}
+
+test "selection hands every link the configured timeout" {
+    provide { std.Log.Null } {
+        let links = test_links(1, GATE_T0)
+        links[0].last_received = .Some(GATE_T0 - 8_000)
+        gate_select(mut links, GATE_T0)
+        assert links[0].is_timed_out(GATE_T0)
+        select_connection_idx(mut links, .None, GATE_T0, Settings { conn_timeout_ms: 12_000 })
+        assert !links[0].is_timed_out(GATE_T0)
+    }
+}

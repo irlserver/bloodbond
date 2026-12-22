@@ -1,0 +1,50 @@
+/// What the servers for local clients share: writes that never wait, and changes of what to wait for.
+namespace srtla_send
+
+/// Most bytes read from a client per wakeup, so a busy one cannot hold up the packets.
+pub const CLIENT_READ_BYTES: u64 = 16_384
+/// Connections that may wait to be accepted.
+pub const CLIENT_BACKLOG: i32 = 1_024
+
+/// Sends as much of `out` as the socket takes without waiting and removes it. Returns whether
+/// everything is gone.
+pub fn send_waiting(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while !out.is_empty() {
+        let n = try { std.sys.Net.send_from(fd, out, 0)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return false
+            _ => ?
+        }
+        out.consume(n)
+    }
+    true
+}
+
+/// Watches `fd` for room to write while `writing`, and otherwise for something to read. Never both: a
+/// client that does not take its answers gets no more requests read.
+pub fn watch_client(mut poller: std.sys.Poller, fd: std.os.Fd, source: Source, writing: bool)
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    std.sys.Poll.modify_fd(mut poller, fd.borrow(), source.token(), std.sys.Interest.of(if writing { .Writable } else { .Readable }))?
+}
+
+/// Stops watching `fd` and closes it.
+pub fn close_watched(mut poller: std.sys.Poller, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Makes `fd` non-blocking and watches it for something to read. Closes it when that fails.
+pub fn watch_readable(mut poller: std.sys.Poller, move fd: std.os.Fd, source: Source) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), source.token(), std.sys.Interest.of(.Readable))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    fd
+}
