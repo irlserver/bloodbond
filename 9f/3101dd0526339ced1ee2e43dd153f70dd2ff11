@@ -1,0 +1,19 @@
+scripts/cc-old-glibc.sh
+  s_4fdd5f88fc5e07::t_00d17030ead090 26-28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9f3101dd0526339ced1ee2e43dd153f70dd2ff11",
+  "prompts": {},
+  "sessions": {
+    "s_4fdd5f88fc5e07": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_4fdd5f88fc5e07",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
