@@ -1,0 +1,19 @@
+.github/workflows/ci.yml
+  s_80d3e5e8c53e61::t_c7c5cc31b50943 161-164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3438984c708f8f1e48a4dca9fab5c118c3693354",
+  "prompts": {},
+  "sessions": {
+    "s_80d3e5e8c53e61": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_80d3e5e8c53e61",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
