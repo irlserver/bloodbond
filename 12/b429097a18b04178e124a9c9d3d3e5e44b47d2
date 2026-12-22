@@ -1,0 +1,420 @@
+oracle/main.blood
+  s_8b5b455d3d1acc::t_67c5dbb84e9b1b 1-190
+srtla-send/metrics.blood
+  s_8b5b455d3d1acc::t_0741cb496e0e32 1-103
+bond/package.blood
+  s_8b5b455d3d1acc::t_b28734caec7da5 1-5
+srtla-send/encoder_listener_tests.blood
+  s_8b5b455d3d1acc::t_92e99f297afeac 1-50
+srtla-send/control_socket.blood
+  s_8b5b455d3d1acc::t_4ecd3f3d2916e4 1-267
+srtla-send/status.blood
+  s_8b5b455d3d1acc::t_a671c61ad383e2 1-82
+srtla-send/debug_text.blood
+  s_8b5b455d3d1acc::t_83381c9ebc5f9a 1-67
+bond/rtt_tests.blood
+  s_8b5b455d3d1acc::t_6cb6113f1fe6c3 1-97
+bond/batch.blood
+  s_8b5b455d3d1acc::t_9904273e19f5d7 1-125
+wire/constants.blood
+  s_8b5b455d3d1acc::t_4b1be4e3ab558f 1-51
+bond/enhanced.blood
+  s_8b5b455d3d1acc::t_ca2d49a0f72fac 1-207
+srtla-send/stats_tests.blood
+  s_8b5b455d3d1acc::t_d09fb0eaf9589f 1-80
+srtla-send/subscriptions.blood
+  s_8b5b455d3d1acc::t_b888211c14ca05 1-85
+bond/settings.blood
+  s_8b5b455d3d1acc::t_60d12fd20be796 1-94
+bond/congestion.blood
+  s_8b5b455d3d1acc::t_f23b09757aa705 1-220
+srtla-send/suggest.blood
+  s_8b5b455d3d1acc::t_55b061b4782dd7 1-51
+srtla-send/housekeeping_tests.blood
+  s_8b5b455d3d1acc::t_fed63f106c12b5 1-71
+bond/priority.blood
+  s_8b5b455d3d1acc::t_61a5a8a6baae0f 1-82
+oracle/rust/Cargo.toml
+  s_8b5b455d3d1acc::t_dfe9279913700a 1-11
+bond/uplink_list_tests.blood
+  s_8b5b455d3d1acc::t_ea896219451b63 1-90
+bond/reconnection_tests.blood
+  s_8b5b455d3d1acc::t_ca4289f5d01577 1-79
+srtla-send/tokens_tests.blood
+  s_8b5b455d3d1acc::t_9d5f99db18a3f6 1-10
+bond/incoming.blood
+  s_8b5b455d3d1acc::t_6494668c90fc5f 1-18
+bond/routing.blood
+  s_8b5b455d3d1acc::t_035cbf07b0e98b 1-42
+srtla-send/net_log_tests.blood
+  s_8b5b455d3d1acc::t_28e3ae9a31ee84 1-31
+srtla-send/lookup_thread.blood
+  s_8b5b455d3d1acc::t_4bf1b67e433db9 1-119
+bond/rtt.blood
+  s_8b5b455d3d1acc::t_949b728b649042 1-178
+srtla-send/reload.blood
+  s_8b5b455d3d1acc::t_742449ee334f7f 1-139
+bond/client_pin.blood
+  s_8b5b455d3d1acc::t_94726a804aafa1 1-57
+bond/classifier.blood
+  s_8b5b455d3d1acc::t_af37a8d0a3059e 1-269
+srtla-send/reload_tests.blood
+  s_8b5b455d3d1acc::t_2fff438181095a 1-101
+bond/link_ack.blood
+  s_8b5b455d3d1acc::t_cbf376559cdae4 1-200
+srtla-send/config_file.blood
+  s_8b5b455d3d1acc::t_4aab6a5db3bd74 1-210
+bond/client_dedup_tests.blood
+  s_8b5b455d3d1acc::t_34415b9ef648fb 1-64
+.github/workflows/ci.yml
+  s_80d3e5e8c53e61::t_c7c5cc31b50943 157-160
+  s_fb542a9489be8d::t_b77467ca510b33 46,71
+  s_8b5b455d3d1acc::t_4f0eb563d7a23b 1-45,47-70,72-156,161-183
+  s_8b5b455d3d1acc::t_603bc9b3e94c46 184-186
+  s_8b5b455d3d1acc::t_d572d14e3ab963 187-189
+srtla-send/encoder_listener.blood
+  s_8b5b455d3d1acc::t_caf7c68c8819fd 1-73
+bond/batch_tests.blood
+  s_8b5b455d3d1acc::t_48b7d7852bbe79 1-93
+bond/client_pin_tests.blood
+  s_8b5b455d3d1acc::t_7a19abaca84cf8 1-55
+srtla-send/lookups_tests.blood
+  s_8b5b455d3d1acc::t_e77b5df3844f0f 1-124
+srtla-send/stdin.blood
+  s_8b5b455d3d1acc::t_05ad31c4dba834 1-59
+srtla-send/request.blood
+  s_8b5b455d3d1acc::t_c06bbe91184a4e 1-117
+srtla-send/addresses.blood
+  s_8b5b455d3d1acc::t_830159e87f6c29 1-35
+bond/verdicts.blood
+  s_8b5b455d3d1acc::t_b6ee05c64db012 1-21
+srtla-send/lookups.blood
+  s_8b5b455d3d1acc::t_ab5d8f6e995211 1-190
+oracle/rust/src/main.rs
+  s_8b5b455d3d1acc::t_c69f1f49759401 1-295
+bond/registration.blood
+  s_8b5b455d3d1acc::t_038d82bafbd283 1-363
+bond/bitrate.blood
+  s_8b5b455d3d1acc::t_fa937fe20b4331 1-34
+srtla-send/json_reader.blood
+  s_8b5b455d3d1acc::t_827759df0118b8 1-391
+srtla-send/control.blood
+  s_8b5b455d3d1acc::t_8f4a1cfd80c58c 1-138
+srtla-send/uplink_socket_tests.blood
+  s_8b5b455d3d1acc::t_3d6aaa6607b8a6 1-300
+srtla-send/main.blood
+  s_8b5b455d3d1acc::t_cdfa4beb8d4482 1-32
+bond/link.blood
+  s_8b5b455d3d1acc::t_0f7b760301f355 1-204
+bond/dead_link_sim_tests.blood
+  s_8b5b455d3d1acc::t_a56ca7ae8ae800 1-370
+.codespellrc
+  s_8b5b455d3d1acc::t_928d647c598970 1-4
+srtla-send/startup.blood
+  s_8b5b455d3d1acc::t_3bdf537c3bfb53 1-102
+srtla-send/cli_flags.blood
+  s_8b5b455d3d1acc::t_12c7f55cd063df 1-126
+.gitignore
+  s_8b5b455d3d1acc::t_ae17b538b74363 1-15
+srtla-send/cli.blood
+  s_8b5b455d3d1acc::t_4e5ef877e3b045 1-276
+package.lock
+  s_8b5b455d3d1acc::t_bf46e95e0a3c2c 1-23
+bond/quality.blood
+  s_8b5b455d3d1acc::t_7a4c2f833d1d95 1-48
+oracle/README.md
+  s_8b5b455d3d1acc::t_172064cbf5fb80 1-7,9-19
+  s_fb542a9489be8d::t_274bd21be0a56e 8
+bond/link_stall.blood
+  s_8b5b455d3d1acc::t_24d2833d85fba2 1-233
+wire/package.blood
+  s_8b5b455d3d1acc::t_4694d239c1ccda 1-7
+.gitattributes
+  s_8b5b455d3d1acc::t_a22e545ebe9d30 1
+scripts/build-release.sh
+  s_8b5b455d3d1acc::t_e9b6aeef427ef8 1-43,45
+  s_fb542a9489be8d::t_96aa6fac041b5f 44
+srtla-send/logging.blood
+  s_8b5b455d3d1acc::t_6b897f91203e7b 1-221
+bond/selection_tests.blood
+  s_8b5b455d3d1acc::t_f851fc87449934 1-142
+bond/selection.blood
+  s_8b5b455d3d1acc::t_8116f0cb4561cf 1-35
+bond/classifier_tests.blood
+  s_8b5b455d3d1acc::t_181f7f6964555a 1-158
+bond/no_link_log_tests.blood
+  s_8b5b455d3d1acc::t_b0ecae75f30249 1-36
+srtla-send/side_channels.blood
+  s_8b5b455d3d1acc::t_54b86e53e898ab 1-93
+bond/no_link_log.blood
+  s_8b5b455d3d1acc::t_bce92ff7ac6162 1-77
+bond/log_lines_tests.blood
+  s_8b5b455d3d1acc::t_10dc0d9e8e6705 1-29
+bond/priority_tests.blood
+  s_8b5b455d3d1acc::t_b253a3983ad7da 1-79
+srtla-send/json.blood
+  s_8b5b455d3d1acc::t_234e7c1f9fac09 1-107
+scripts/changelog.sh
+  s_8b5b455d3d1acc::t_e16bb9e84b75d2 1-134
+srtla-send/control_tests.blood
+  s_8b5b455d3d1acc::t_e11daf5fdfc818 1-137
+bond/classic.blood
+  s_8b5b455d3d1acc::t_6f8304de77c256 1-20
+wire/srtla.blood
+  s_8b5b455d3d1acc::t_10ef70868a0782 1-106
+docs/CONTROL_PROTOCOL.md
+  s_8b5b455d3d1acc::t_6cce8d3a0cc621 1-181
+.github/actions/setup-blood/action.yml
+  s_8b5b455d3d1acc::t_1aa0311211418a 1-24
+srtla-send/random.blood
+  s_8b5b455d3d1acc::t_27dab90b64740b 1-30
+bond/inbound_tests.blood
+  s_8b5b455d3d1acc::t_c3b535747ab19a 1-71
+bond/telemetry.blood
+  s_8b5b455d3d1acc::t_fed20ee3669701 1-68
+bond/link_weight_tests.blood
+  s_8b5b455d3d1acc::t_001b80f9b10995 1-71
+srtla-send/housekeeping.blood
+  s_8b5b455d3d1acc::t_f92a6b3de67c74 1-189
+AGENTS.md
+  s_8b5b455d3d1acc::t_74d27c8534cc0c 1-16
+  s_8b5b455d3d1acc::t_098c7d881c0224 17-19
+  s_8b5b455d3d1acc::t_18b9334f4d6b6e 20-36
+srtla-send/version_tests.blood
+  s_8b5b455d3d1acc::t_ae04493bdd9101 1-18
+srtla-send/config_file_tests.blood
+  s_8b5b455d3d1acc::t_ff2a2c467b00a9 1-62
+srtla-send/logging_tests.blood
+  s_8b5b455d3d1acc::t_856512f211b271 1-89
+LICENSE
+  s_8b5b455d3d1acc::t_ee9f3caebedb85 1-2,4-21
+  s_9a04d7b607deb0::t_b65675fb05cf5c 3
+scripts/package-deb.sh
+  s_8b5b455d3d1acc::t_0fe64af1d3135f 1-69
+bond/link_cc.blood
+  s_8b5b455d3d1acc::t_21fb6cca5d2c9c 1-418
+docs/EXTENDED_KEEPALIVE.md
+  s_8b5b455d3d1acc::t_6e93ff269787b7 1-28
+srtla-send/bond_bench_tests.blood
+  s_8b5b455d3d1acc::t_3b049852507dc4 1-97
+srtla-send/uplinks.blood
+  s_8b5b455d3d1acc::t_572d275a873c3f 1-198
+bond/filters_tests.blood
+  s_8b5b455d3d1acc::t_196aa3ccd8b928 1-38
+srtla-send/subscriptions_tests.blood
+  s_8b5b455d3d1acc::t_c5be8899a6c7a7 1-36
+srtla-send/clock.blood
+  s_8b5b455d3d1acc::t_ab7786d765c076 1-20
+srtla-send/suggest_tests.blood
+  s_8b5b455d3d1acc::t_c92d530ea7906b 1-11
+bond/link_send.blood
+  s_8b5b455d3d1acc::t_1ebb02ee7121fe 1-84
+bond/link_ack_tests.blood
+  s_8b5b455d3d1acc::t_1c627e11e2e556 1-321
+docs/KEYFRAME_PRIORITY.md
+  s_8b5b455d3d1acc::t_6774303c0a88fa 1-57
+srtla-send/package.blood
+  s_8b5b455d3d1acc::t_93a0f15fb8115e 1-16
+srtla-send/debug_text_tests.blood
+  s_8b5b455d3d1acc::t_55af701b12e1a5 1-21
+srtla-send/uplink_socket.blood
+  s_8b5b455d3d1acc::t_9c37ee9133195a 1-159
+wire/srt.blood
+  s_8b5b455d3d1acc::t_b94bd30948fbef 1-152
+README.md
+  s_8b5b455d3d1acc::t_b17c0545bb6457 1-26,28-129
+  s_fb542a9489be8d::t_2791bc8832888f 27
+bond/bitrate_tests.blood
+  s_8b5b455d3d1acc::t_c778ef84975710 1-21
+bond/probing.blood
+  s_8b5b455d3d1acc::t_62f953bd3c9283 1-100
+srtla-send/packets.blood
+  s_8b5b455d3d1acc::t_61975e3c78cd53 1-104
+srtla-send/metrics_server.blood
+  s_8b5b455d3d1acc::t_0b7f1031d7ec66 1-197
+oracle/network.blood
+  s_8b5b455d3d1acc::t_29c532b1010f5f 1-173
+srtla-send/request_tests.blood
+  s_8b5b455d3d1acc::t_11539503bf2372 1-58
+.github/workflows/build.yml
+  s_8b5b455d3d1acc::t_9b73850cefa919 1-61
+srtla-send/flush.blood
+  s_8b5b455d3d1acc::t_012f12d5741a6a 1-82
+bond/stall_deselect_tests.blood
+  s_8b5b455d3d1acc::t_13d5fa4b1d05a1 1-672
+srtla-send/priority_listener.blood
+  s_8b5b455d3d1acc::t_a5f8786b187ddf 1-112
+bond/quality_tests.blood
+  s_8b5b455d3d1acc::t_6a2fdb4cedb254 1-54
+bond/registration_tests.blood
+  s_8b5b455d3d1acc::t_6bd80f297380ab 1-316
+srtla-send/rehome.blood
+  s_8b5b455d3d1acc::t_1b0b275a2d18a8 1-121
+srtla-send/cli_tests.blood
+  s_8b5b455d3d1acc::t_948fa194ebcadd 1-98
+wire/wire_tests.blood
+  s_8b5b455d3d1acc::t_ad4924896045d2 1-133
+srtla-send/client_io.blood
+  s_8b5b455d3d1acc::t_6a423c3eaf7c49 1-50
+srtla-send/addresses_tests.blood
+  s_8b5b455d3d1acc::t_dbed254fb1e760 1-43
+.github/release-notes-header.md
+  s_8b5b455d3d1acc::t_044f449dc1b77b 1-21
+bond/link_tests.blood
+  s_8b5b455d3d1acc::t_3856039390393f 1-123
+bond/dead_link_tests.blood
+  s_8b5b455d3d1acc::t_7981bc7cd61461 1-256
+bond/reconnection.blood
+  s_8b5b455d3d1acc::t_a9e1a4827893cb 1-114
+bond/link_weight.blood
+  s_8b5b455d3d1acc::t_04877f0014dd49 1-64
+srtla-send/event_loop.blood
+  s_8b5b455d3d1acc::t_90305d870e39bb 1-347
+srtla-send/version.blood
+  s_8b5b455d3d1acc::t_e4f30d0794284d 1-23
+bond/srtla_ack_credit_tests.blood
+  s_8b5b455d3d1acc::t_fe049affe4a29a 1-83
+bond/feedback.blood
+  s_8b5b455d3d1acc::t_07f4107e1811c8 1-76
+srtla-send/rehome_tests.blood
+  s_8b5b455d3d1acc::t_ef6036d8491ae5 1-129
+bond/link_rejoin.blood
+  s_8b5b455d3d1acc::t_cfaf830e5b54f3 1-121
+bond/seq.blood
+  s_8b5b455d3d1acc::t_4e937a593e106b 1-48
+srtla-send/interface_tests.blood
+  s_8b5b455d3d1acc::t_090b6acbc6c323 1-49
+srtla-send/stats.blood
+  s_8b5b455d3d1acc::t_17274573d6dd42 1-217
+bond/link_life_tests.blood
+  s_8b5b455d3d1acc::t_9e092ffc4a6123 1-216
+bond/feedback_tests.blood
+  s_8b5b455d3d1acc::t_a6306dfa77e66f 1-85
+srtla-send/batch_io.blood
+  s_8b5b455d3d1acc::t_eb1fccdb053d25 1-229
+srtla-send/socket_failure.blood
+  s_8b5b455d3d1acc::t_ade865aff6f6f1 1-129
+srtla-send/build_info.blood
+  s_8b5b455d3d1acc::t_dd69f68bb00401 1-11
+RELEASING.md
+  s_8b5b455d3d1acc::t_7d3f6ffd7195ce 1-9
+bond/link_stall_tests.blood
+  s_8b5b455d3d1acc::t_607d31bdd8e93c 1-158
+bond/link_life.blood
+  s_8b5b455d3d1acc::t_c73c0bf9c911b1 1-259
+bond/probing_tests.blood
+  s_8b5b455d3d1acc::t_1872a8e18cd84d 1-84
+srtla-send/interface.blood
+  s_8b5b455d3d1acc::t_8ae1f655e1ba7c 1-77
+bond/sequence.blood
+  s_8b5b455d3d1acc::t_c933554af6b64c 1-46
+bond/client_dedup.blood
+  s_8b5b455d3d1acc::t_c9747f02d27635 1-83
+bond/congestion_tests.blood
+  s_8b5b455d3d1acc::t_d0353cedb19e16 1-124
+bond/inbound.blood
+  s_8b5b455d3d1acc::t_4ae3320a522ba3 1-69
+bond/link_rejoin_tests.blood
+  s_8b5b455d3d1acc::t_aa3e90fa3b1843 1-82
+srtla-send/startup_tests.blood
+  s_8b5b455d3d1acc::t_ab3580012cf832 1-94
+srtla-send/net_sys.blood
+  s_8b5b455d3d1acc::t_bc0f874473eb90 1-66
+srtla-send/tokens.blood
+  s_8b5b455d3d1acc::t_df49523118f93e 1-53
+bond/uplink_list.blood
+  s_8b5b455d3d1acc::t_03627defbad522 1-149
+.github/workflows/release.yml
+  s_8b5b455d3d1acc::t_cdcfefb9722a49 1-61
+bond/link_send_tests.blood
+  s_8b5b455d3d1acc::t_96ba371f74db10 1-89
+bond/enhanced_tests.blood
+  s_8b5b455d3d1acc::t_39bd673c12d7e8 1-224
+tests/end_to_end.py
+  s_8b5b455d3d1acc::t_6e96a502432a0d 1-335
+bond/testing.blood
+  s_8b5b455d3d1acc::t_2dbd9e3e97acf3 1-28
+bond/seq_tests.blood
+  s_8b5b455d3d1acc::t_3574ea2241e9c8 1-19
+bond/sequence_tests.blood
+  s_8b5b455d3d1acc::t_9c7d4ef1673032 1-48
+srtla-send/flush_tests.blood
+  s_8b5b455d3d1acc::t_d2ae44aed27bbb 1-78
+bond/filters.blood
+  s_8b5b455d3d1acc::t_3da13c0779be5b 1-134
+scripts/bench-loopback.sh
+  s_8b5b455d3d1acc::t_2cce57953abc02 1-119
+scripts/cc-old-glibc.sh
+  s_4fdd5f88fc5e07::t_00d17030ead090 26-28
+  s_8b5b455d3d1acc::t_60e289bbeb28b5 1-25,29-33
+srtla-send/socket_failure_tests.blood
+  s_8b5b455d3d1acc::t_2af7ecfb87a2c5 1-35
+scripts/version.sh
+  s_8b5b455d3d1acc::t_0a4353a2d97a33 1-10
+oracle/compare.py
+  s_8b5b455d3d1acc::t_9e253fb8f6eb7b 1-39
+bond/link_cc_tests.blood
+  s_8b5b455d3d1acc::t_5b1ebff93b80e2 1-268
+workspace.blood
+  s_8b5b455d3d1acc::t_6ca879aa08b02d 1-5
+oracle/package.blood
+  s_8b5b455d3d1acc::t_d597159ad657c0 1-10
+srtla-send/metrics_tests.blood
+  s_8b5b455d3d1acc::t_d651977775747b 1-117
+.github/FUNDING.yml
+  s_8b5b455d3d1acc::t_58ea0818d278cc 1-3
+.github/workflows/upstream.yml
+  s_8b5b455d3d1acc::t_a94666daf0cbf4 1-35
+UPSTREAM
+  s_8b5b455d3d1acc::t_73a8a6b901ff9e 1
+scripts/watch-upstream.py
+  s_8b5b455d3d1acc::t_41648f6c845a7f 1-114
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "12b429097a18b04178e124a9c9d3d3e5e44b47d2",
+  "prompts": {},
+  "sessions": {
+    "s_4fdd5f88fc5e07": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_4fdd5f88fc5e07",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    },
+    "s_80d3e5e8c53e61": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_80d3e5e8c53e61",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    },
+    "s_8b5b455d3d1acc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "56f59569-b430-4fd6-a736-4d053a7ca0b9",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    },
+    "s_9a04d7b607deb0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_9a04d7b607deb0",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    },
+    "s_fb542a9489be8d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_fb542a9489be8d",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
