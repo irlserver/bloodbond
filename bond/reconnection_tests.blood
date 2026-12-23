@@ -42,55 +42,19 @@ test "a retry lands on the tick it is due despite jitter, and not a tick early" 
     }
 }
 
-test "the first registration is retried every tick and not counted" {
+test "a link that never registered is rebuilt every five seconds after its grace" {
     provide { std.Log.Null } {
-        let r = Reconnection.new_with_grace(5_000)
-        assert r.startup_grace_deadline_ms == 10_000
-        assert r.in_startup_grace(9_999) && !r.in_startup_grace(10_000)
-        assert !r.should_attempt_reconnect(10_000) && r.should_attempt_reconnect(10_001)
-        r.record_attempt("test", 10_001)
-        assert r.reconnect_failure_count == 0
-        assert r.should_attempt_reconnect(11_000)
+        let r = Reconnection.new_with_grace(50_000)
+        let first = 50_000 + STARTUP_GRACE_MS
+        assert r.in_startup_grace(first - 1) && !r.should_attempt_reconnect(first - 1)
+        assert !r.in_startup_grace(first) && r.should_attempt_reconnect(first)
+        r.record_attempt("test", first)
+        assert !r.in_startup_grace(first) && r.reconnect_failure_count == 1
+        assert !r.should_attempt_reconnect(first + 1_000) && r.should_attempt_reconnect(first + 5_000)
     }
 }
 
-test "a registration probe goes out every second between slow rebuilds" {
-    provide { std.Log.Null } {
-        let r = Reconnection {}
-        r.mark_established("l", 1)
-        for i in 0..4u64 {
-            let now_ms = 10_000 + i * 1_000
-            assert r.should_attempt_reconnect(now_ms) && !r.begin_probe(now_ms)
-            r.record_attempt("l", now_ms)
-        }
-        for i in 1..5u64 {
-            let now_ms = 13_000 + i * 1_000
-            assert !r.should_attempt_reconnect(now_ms) && r.begin_probe(now_ms)
-            assert !r.begin_probe(now_ms + 100)
-        }
-        assert r.should_attempt_reconnect(18_000)
-    }
-}
-
-test "a link that never registered is not probed" {
-    let r = Reconnection { reconnect_failure_count: 4 }
-    assert !r.begin_probe(100_000)
-}
-
-test "a silent link registers again every second, in time for SRT" {
-    let r = Reconnection {}
-    let heard: u64 = 100_000
-    assert !r.begin_refresh(heard + 1_499, heard, 50.0)
-    let refreshes: Vec<u64> = []
-    for i in 0..5u64 {
-        let silence_ms = 700 + i * 1_000
-        if r.begin_refresh(heard + silence_ms, heard, 50.0) { refreshes.push(silence_ms) }
-    }
-    assert refreshes == [1_700, 2_700, 3_700, 4_700]
-}
-
-test "a slow link gets time for its keepalive echo" {
-    let r = Reconnection {}
-    assert !r.begin_refresh(102_500, 100_000, 800.0)
-    assert r.begin_refresh(102_600, 100_000, 800.0)
+test "how long a registered link may be silent follows its round trip" {
+    assert silence_limit_ms(0.0) == 1_500 && silence_limit_ms(50.0) == 1_500
+    assert silence_limit_ms(800.0) == 2_600
 }

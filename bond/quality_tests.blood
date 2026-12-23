@@ -40,15 +40,15 @@ test "a new link is only lightly penalised for losses" {
 }
 
 /// What a loss-free link with this round trip earns on top of the clean bonus.
-fn quality_rtt_factor(rtt_ms: f64) -> f64 {
+fn quality_rtt_factor(rtt_ms: u64) -> f64 {
     let l = test_link(1_000_000)
     l.reconnection.connection_established_ms = 965_000
-    for _ in 0..16u64 { l.rtt.kalman_rtt.update(rtt_ms) }
+    l.rtt.update_estimate(rtt_ms, 1_000_000)
     calculate_quality_multiplier(l, 1_000_000) / 1.1
 }
 
 test "a short round trip earns a small bonus and a long one costs nothing" {
-    assert near(quality_rtt_factor(20.0), 1.03, 0.0001)
-    assert near(quality_rtt_factor(198.0), 200.0 / 198.0, 0.001)
-    assert near(quality_rtt_factor(800.0), 1.0, 0.0001)
+    assert near(quality_rtt_factor(20), 1.03, 0.0001)
+    assert near(quality_rtt_factor(198), 200.0 / 198.0, 0.001)
+    assert near(quality_rtt_factor(800), 1.0, 0.0001)
 }

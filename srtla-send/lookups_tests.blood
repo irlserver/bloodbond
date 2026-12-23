@@ -68,7 +68,7 @@ test "a host with a NUL in it fails like any other lookup" {
         defer std.sys.Poll.close(mut poller)?
         let l = Lookups.open(mut poller)?
         defer l.close(mut poller)
-        l.start("a\0b", 1, .Reload, 100)
+        l.start("a\0b", 1, .Reload { number: 1 }, 100)
         let ended = take_lookups(mut l, mut poller, 1, 100)?
         assert lookup_said(ended[0]) == "dns lookup | file name contained an unexpected NUL byte"
     }
@@ -82,8 +82,8 @@ test "a lookup that hangs is given up on after three seconds, and its late answe
         defer l.close(mut poller)
         // A job whose thread never started stands in for one that hangs.
         let job = new_lookup_job("slow.example", l.report_to)?
-        let deadline_ms = LookupPurpose.Reload.deadline_ms(1_000)
-        l.pending.push(PendingLookup { job, purpose: .Reload, host: "slow.example", port: 1, deadline_ms })
+        let deadline_ms = LookupPurpose.Reload { number: 1 }.deadline_ms(1_000)
+        l.pending.push(PendingLookup { job, purpose: .Reload { number: 1 }, host: "slow.example", port: 1, deadline_ms })
         assert l.next_deadline() == .Some(4_000)
         assert l.finished(3_999) is .None
         let .Some(r) = l.finished(4_000) else { assert false; return }

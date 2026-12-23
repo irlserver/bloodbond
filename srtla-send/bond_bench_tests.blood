@@ -68,7 +68,7 @@ fn BondBench.kill(mut b: BondBench, now_ms: u64) {
 }
 
 fn BondBench.tick(mut b: BondBench, mut gate: RehomeGate, mut outage: Option<u64>, now_ms: u64) needs { UplinkIo } {
-    b.uplinks.housekeeping(mut b.poller, mut b.lookups, mut gate, mut outage, false, now_ms)
+    b.uplinks.housekeeping(mut b.poller, mut b.lookups, mut gate, mut outage, bond.Settings {}, now_ms)
 }
 
 /// Every packet waiting at the receiver.

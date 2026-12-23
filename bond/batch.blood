@@ -7,12 +7,14 @@ namespace bond
 
 /// Most datagrams handed to one system call.
 pub const BATCH_SEND_SIZE: u64 = 32
+/// Most packets one link keeps queued. A link whose socket is full keeps what the kernel refused, and
+/// its score falls with every packet, so other links take over long before this. Only a stalled link
+/// that is alone gets here, and what waits longer would arrive too late.
+pub const MAX_QUEUED_PACKETS: u64 = 256
 priv const BATCH_FLUSH_INTERVAL_MS: u64 = 15
 
 pub const HIGH_LOAD_THRESHOLD_BPS: f64 = 5_000_000.0
 pub const LOW_ACTIVITY_THRESHOLD_BPS: f64 = 500_000.0
-
-priv const BATCH_LOG: str = "srtla_core::connection::batch_send"
 
 /// How many packets a link gathers before it sends, by how busy it is.
 @derive(Copy, Eq, Show)
@@ -36,51 +38,65 @@ priv fn Regime.batch_size(r: Regime) -> u64 {
 priv struct Queued { offset: u64, len: u64, seq: Option<u32>, queue_time_ms: u64 }
 
 /// Packets stored back to back in one buffer, oldest first.
-pub struct Drained {
+pub struct Queue {
     priv bytes: Vec<u8> = []
     priv entries: Vec<Queued> = []
 }
 
 @inline
-pub fn Drained.len(d: Drained) -> u64 { d.entries.len() }
+pub fn Queue.len(q: Queue) -> u64 { q.entries.len() }
 
 @inline
-pub fn Drained.is_empty(d: Drained) -> bool { d.entries.is_empty() }
+pub fn Queue.is_empty(q: Queue) -> bool { q.entries.is_empty() }
 
 /// The bytes of packet `i`.
 @inline
-pub fn Drained.packet(d: Drained, i: u64) -> [u8] {
-    let entry = d.entries[i]
-    d.bytes[entry.offset..entry.offset + entry.len]
+pub fn Queue.packet(q: Queue, i: u64) -> [u8] {
+    let entry = q.entries[i]
+    q.bytes[entry.offset..entry.offset + entry.len]
 }
 
 /// The sequence packet `i` is tracked by, or `.None` for SRT control packets and duplicate probes.
 @inline
-pub fn Drained.sequence(d: Drained, i: u64) -> Option<u32> { d.entries[i].seq }
+pub fn Queue.sequence(q: Queue, i: u64) -> Option<u32> { q.entries[i].seq }
 
 /// When packet `i` was queued.
 @inline
-pub fn Drained.queued_ms(d: Drained, i: u64) -> u64 { d.entries[i].queue_time_ms }
+pub fn Queue.queued_ms(q: Queue, i: u64) -> u64 { q.entries[i].queue_time_ms }
 
-priv fn Drained.clear(mut d: Drained) {
-    d.bytes.clear()
-    d.entries.clear()
+@inline
+priv fn Queue.push(mut q: Queue, packet: [u8], seq: Option<u32>, queue_time_ms: u64) {
+    q.entries.push(Queued { offset: q.bytes.len(), len: packet.len(), seq, queue_time_ms })
+    q.bytes.push_bytes(packet)
+}
+
+priv fn Queue.clear(mut q: Queue) {
+    q.bytes.clear()
+    q.entries.clear()
 }
 
 pub struct Batch {
-    priv queue: Drained
+    priv queue: Queue
+    /// How many of the oldest packets the kernel refused in the last flush.
+    priv refused: u64 = 0
     priv last_flush_ms: u64 = 0
     priv regime: Regime = .Normal
 }
 
-pub fn Batch.new() -> Batch { Batch { queue: Drained {} } }
+pub fn Batch.new() -> Batch { Batch { queue: Queue {} } }
 
-/// Queues a copy of `packet` and returns whether the queue is now full.
+/// Whether the queue takes no more packets.
+@inline
+pub fn Batch.is_full(b: Batch) -> bool { b.queue.len() >= MAX_QUEUED_PACKETS }
+
+/// Queues a copy of `packet` and returns whether a whole batch has arrived since the last flush.
+///
+/// Packets the kernel refused do not count, so a link with a full socket is not flushed again for
+/// every single packet.
 @inline
 pub fn Batch.queue_packet(mut b: Batch, packet: [u8], seq: Option<u32>, now_ms: u64) -> bool {
-    b.queue.entries.push(Queued { offset: b.queue.bytes.len(), len: packet.len(), seq, queue_time_ms: now_ms })
-    b.queue.bytes.push_bytes(packet)
-    b.queue.len() >= b.regime.batch_size()
+    b.queue.push(packet, seq, now_ms)
+    b.queue.len() - b.refused >= b.regime.batch_size()
 }
 
 pub fn Batch.update_regime_for_bps(mut b: Batch, bps: f64) { b.regime = Regime.from_bps(bps) }
@@ -99,27 +115,41 @@ pub fn Batch.has_queued_packets(b: Batch) -> bool { !b.queue.is_empty() }
 @inline
 pub fn Batch.queued_count(b: Batch) -> i32 { b.queue.len().to_i32() }
 
-/// Takes every queued packet and starts a new flush interval. Hand the result back to `recycle` after
-/// sending, so that the next packets reuse its memory.
-pub fn Batch.drain(mut b: Batch, now_ms: u64) -> Drained needs { std.Log } {
-    b.last_flush_ms = now_ms
-    if b.queue.is_empty() { return Drained {} }
-    let drained = std.mem.replace(mut b.queue, Drained {})
-    if drained.len() > 1 && std.Log.enabled(.Debug, BATCH_LOG) {
-        std.Log.log(.Debug, BATCH_LOG, "Batch drain: ${drained.len()} packets ready to send")
+/// The queued packets, oldest first.
+@inline
+pub fn Batch.queued(b: Batch) -> view Queue { b.queue }
+
+/// Forgets the refused packets for which `is_delivered` holds. A link that takes packets again must
+/// not start with a burst that other links have replaced.
+pub fn Batch.discard_refused(mut b: Batch, is_delivered: (u32) -> bool) {
+    if b.refused == 0 { return }
+    let kept = Queue {}
+    for i in 0..b.queue.len() {
+        if i < b.refused && b.queue.sequence(i) is .Some(seq) && is_delivered(seq) { continue }
+        kept.push(b.queue.packet(i), b.queue.sequence(i), b.queue.queued_ms(i))
     }
-    drained
+    b.queue = move kept
 }
 
-/// Takes back the memory of a sent batch, unless packets have been queued in new memory since.
-pub fn Batch.recycle(mut b: Batch, move sent: Drained) {
-    if sent.is_empty() || b.has_queued_packets() { return }
-    sent.clear()
-    b.queue = move sent
+/// Records a flush that sent the oldest `sent` packets. The rest stays queued for the next one.
+pub fn Batch.finish_flush(mut b: Batch, sent: u64, now_ms: u64) {
+    b.last_flush_ms = now_ms
+    b.refused = b.queue.len() - sent
+    if b.refused == 0 {
+        b.queue.clear()
+        return
+    }
+    if sent == 0 { return }
+    let kept = Queue {}
+    for i in sent..b.queue.len() {
+        kept.push(b.queue.packet(i), b.queue.sequence(i), b.queue.queued_ms(i))
+    }
+    b.queue = move kept
 }
 
 /// Drops everything queued.
 pub fn Batch.reset(mut b: Batch) {
     b.queue.clear()
+    b.refused = 0
     b.last_flush_ms = 0
 }

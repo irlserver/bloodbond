@@ -90,10 +90,11 @@ test "a weak link gets packets again once the healthy one is loaded enough" {
 test "a link over its in-flight cap is skipped unless every link is" {
     provide { std.Log.Null } {
         let one = links_carrying([12, 6, 20])
-        one[1].cc_target_bps = 200_000
+        fill_path(mut one[1], 17)
+        one[1].in_flight_packets = 6
         assert pick_link(mut one, .None, UNSCORED) == .Some(0)
-        let all = links_carrying([10, 6, 10])
-        for l in mut all { l.cc_target_bps = 200_000 }
+        let all = links_carrying([0, 0, 0])
+        for i in 0..3u64 { fill_path(mut all[i], if i == 1 { 20 } else { 30 }) }
         assert pick_link(mut all, .None, UNSCORED) == .Some(1)
     }
 }

@@ -135,39 +135,25 @@ priv fn fill_by_table(mut b: ReceiveBatch, fd: std.os.Fd) needs { NetSys } fails
     }
 }
 
-/// Sends every packet of `batch` to `to`, waiting whenever the socket is full.
-///
-/// A failure in the middle of a system call's worth ends that call early, so the packet that failed gets one more
-/// try before the failure counts. `on_sent` runs after each call that moved something.
-priv fn send_batch_to(
-    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Drained, mut table: MessageTable, on_sent: || -> (),
-) needs { NetSys } fails { SocketFailure } {
-    let total = batch.len()
-    let sent: u64 = 0
-    while sent < total {
-        let end = std.num.min(sent + DATAGRAM_BATCH, total)
-        let n = try {
-            if std.os.target() is .Linux {
-                send_by_table(fd, to, batch, sent, end, mut table)?
-            } else {
-                send_one_by_one(fd, to, batch, sent, end)?
-            }
-        } catch {
-            std.os.Errno { code } => {
-                if code != std.os.EAGAIN { fail .Batch { sent, total, code: .Some(code) } }
-                wait_writable(fd)
-                continue
-            }
-        }
-        if n == 0 { fail .Batch { sent, total, code: .None } }
-        on_sent()
-        sent += n
+/// Sends up to a system call's worth of `batch` from packet `from` on, without waiting, and says how many
+/// the kernel took. A socket that was full from the start fails with `EAGAIN` or `ENOBUFS`.
+priv fn send_some(
+    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Queue, from: u64, mut table: MessageTable,
+) -> u64 needs { NetSys } fails { std.os.Errno } {
+    let end = std.num.min(from + DATAGRAM_BATCH, batch.len())
+    if std.os.target() is .Linux {
+        send_by_table(fd, to, batch, from, end, mut table)?
+    } else {
+        send_one_by_one(fd, to, batch, from, end)?
     }
 }
 
+/// `EAGAIN` when the socket's buffer is full, `ENOBUFS` when the interface's queue is.
+priv fn is_send_buffer_full(code: i32) -> bool { code == std.os.EAGAIN || code == std.os.ENOBUFS }
+
 /// Sends packets `from..end` and says how many got away. Fails only when none did.
 priv fn send_one_by_one(
-    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Drained, from: u64, end: u64,
+    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Queue, from: u64, end: u64,
 ) -> u64 needs { NetSys } fails { std.os.Errno } {
     for i in from..end {
         try { let _ = std.os.send_to(fd, to, batch.packet(i))? } catch {
@@ -182,7 +168,7 @@ priv fn send_one_by_one(
 
 /// Sends packets `from..end`, at most a batch of them, in one call and says how many got away.
 priv fn send_by_table(
-    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Drained, from: u64, end: u64, mut table: MessageTable,
+    fd: std.os.Fd, to: std.sys.SocketAddr, batch: bond.Queue, from: u64, end: u64, mut table: MessageTable,
 ) -> u64 needs { NetSys } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) { return 0 }
     let (name, name_len) = std.os.sockaddr_encode(to)
@@ -198,7 +184,7 @@ priv fn send_by_table(
     }
     let raw = fd.borrow().raw_fd()
     loop {
-        let got = try { Option.Some(BatchSys.sendmmsg(raw, mut table.headers, (end - from).to_u32(), 0)?) } catch {
+        let got = try { Option.Some(BatchSys.sendmmsg(raw, mut table.headers, (end - from).to_u32(), MSG_DONTWAIT_LINUX)?) } catch {
             std.os.Errno { code } => {
                 if code != std.os.EINTR { fail std.os.Errno { code } }
                 .None
@@ -208,14 +194,6 @@ priv fn send_by_table(
     }
 }
 
-/// Sleeps until `fd` takes another datagram.
-priv fn wait_writable(fd: std.os.Fd) needs { std.os.Libc } {
-    let waiting = std.os.poll_batch(fd.borrow().raw_fd(), POLLOUT_EVENT)
-    // A failure is an interruption, or past help: the caller's next send tells which.
-    let _ = std.os.Libc.poll(mut waiting, std.ffi.CNfds.from_u64(1), -1) ?? 0
-}
-
-priv const POLLOUT_EVENT: i16 = 4
 priv const MSG_DONTWAIT_LINUX: i32 = 0x40
 priv const SOCKET_NAME_SIZE: u64 = 128
 priv const MESSAGE_PART_SIZE: u64 = 16

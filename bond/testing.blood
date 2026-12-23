@@ -26,3 +26,16 @@ pub fn test_links(count: u64, now_ms: u64) -> Vec<Link> {
         for i in 0..count
     ]
 }
+
+/// Gives the link `packets` packets that nothing has been heard about, in place of what it had.
+pub fn fill_path(mut l: Link, packets: i32) {
+    l.delivery.on_keepalive_echo(u64.MAX)
+    for seq in 0..packets.to_u32() { l.delivery.on_send(seq, 0) }
+    l.in_flight_packets = packets
+}
+
+/// Sends everything queued on the link into a socket that takes it all.
+pub fn flush_all(mut l: Link, now_ms: u64) {
+    let count = l.packets_to_send().len()
+    l.finish_flush(count, now_ms)
+}

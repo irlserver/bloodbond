@@ -106,14 +106,14 @@ fn numbered_packet(seq: u32) -> [u8; 16] {
 }
 
 /// Sends `count` packets on the link.
-fn gate_send(mut l: Link, first: u32, count: u32, now_ms: u64) needs { std.Log } {
+fn gate_send(mut l: Link, first: u32, count: u32, now_ms: u64) {
     for seq in first..first + count { l.queue_data_packet(numbered_packet(seq), .Some(seq), now_ms) }
-    let _ = l.take_batch(now_ms)
+    flush_all(mut l, now_ms)
 }
 
 /// The same, after which an ACK over another link clears them from the log. The link still owes proof
 /// for them but has no backlog.
-fn gate_send_drained(mut l: Link, first: u32, count: u32, now_ms: u64) needs { std.Log } {
+fn gate_send_drained(mut l: Link, first: u32, count: u32, now_ms: u64) {
     gate_send(mut l, first, count, now_ms)
     l.handle_srt_ack((first + count - 1).cast_signed(), now_ms, false)
 }
@@ -405,24 +405,24 @@ test "a link that rejoins ramps its share up instead of taking the stream" {
 }
 
 /// A link whose smoothed round trip is exactly `rtt_ms`.
-fn gate_link_with_rtt(rtt_ms: f64) -> Link {
+fn gate_link_with_rtt(rtt_ms: u64) -> Link {
     let l = test_link(GATE_T0)
-    l.rtt.kalman_rtt.update(rtt_ms)
+    l.rtt.update_estimate(rtt_ms, GATE_T0)
     l
 }
 
 test "how old proof may get follows the round trip between bounds" {
     assert test_link(GATE_T0).effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_ACK_STALE_MS
-    assert gate_link_with_rtt(50.0).effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_STALE_FLOOR_MS
-    assert gate_link_with_rtt(400.0).effective_stall_stale_ms(STALL_ACK_STALE_MS) == 1_600
-    assert gate_link_with_rtt(2_000.0).effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_ACK_STALE_MS
+    assert gate_link_with_rtt(50).effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_STALE_FLOOR_MS
+    assert gate_link_with_rtt(400).effective_stall_stale_ms(STALL_ACK_STALE_MS) == 1_600
+    assert gate_link_with_rtt(2_000).effective_stall_stale_ms(STALL_ACK_STALE_MS) == STALL_ACK_STALE_MS
 }
 
 test "how long a loaded link may be silent follows the round trip between bounds" {
     assert test_link(GATE_T0).silence_pull_window_ms(STALL_ACK_STALE_MS) == SILENCE_PULL_FLOOR_MS
-    assert gate_link_with_rtt(50.0).silence_pull_window_ms(STALL_ACK_STALE_MS) == SILENCE_PULL_FLOOR_MS
-    assert gate_link_with_rtt(300.0).silence_pull_window_ms(STALL_ACK_STALE_MS) == 600
-    assert gate_link_with_rtt(2_000.0).silence_pull_window_ms(STALL_ACK_STALE_MS) == STALL_ACK_STALE_MS
+    assert gate_link_with_rtt(50).silence_pull_window_ms(STALL_ACK_STALE_MS) == SILENCE_PULL_FLOOR_MS
+    assert gate_link_with_rtt(300).silence_pull_window_ms(STALL_ACK_STALE_MS) == 600
+    assert gate_link_with_rtt(2_000).silence_pull_window_ms(STALL_ACK_STALE_MS) == STALL_ACK_STALE_MS
 }
 
 test "one packet in a hundred is due as a probe" {
@@ -447,8 +447,8 @@ test "a held link carries when the last healthy one is gone, and is counted once
 test "a link over its in-flight cap carries when the only other one is held" {
     provide { std.Log.Null } {
         let links = gate_stalled_and_busy()
-        links[1].cc_target_bps = 100_000
-        assert in_flight_cap_exceeded(links[1])
+        fill_path(mut links[1], 64)
+        assert links[1].is_over_in_flight_cap()
         assert gate_select(mut links, GATE_T0) == .Some(1)
         assert links[0].stall_gated
     }
@@ -601,6 +601,7 @@ test "one send short of the limit does not stall a link" {
     }
 }
 
+/// A loss report is no proof either, and adds to the count.
 test "only proof of delivery clears the count of unproven sends" {
     provide { std.Log.Null } {
         let l = test_link(GATE_T0)
@@ -617,7 +618,7 @@ test "only proof of delivery clears the count of unproven sends" {
         l.handle_nak(300, false, GATE_T0)
         l.handle_srt_ack(305, GATE_T0, true)
         assert l.handle_srtla_ack_foreign(310)
-        assert l.unproven_sends == STALL_MIN_UNPROVEN_SENDS
+        assert l.unproven_sends == STALL_MIN_UNPROVEN_SENDS + STALL_LOSS_WEIGHT
     }
 }
 
@@ -625,7 +626,7 @@ test "probes and sends from before a reset are not owed any proof" {
     provide { std.Log.Null } {
         let l = test_link(GATE_T0)
         for seq in 0..100u32 { l.queue_probe_packet(numbered_packet(seq), seq, GATE_T0) }
-        l.take_batch(GATE_T0)
+        flush_all(mut l, GATE_T0)
         assert l.unproven_sends == 0
 
         gate_send(mut l, 0, 50, GATE_T0)
@@ -668,5 +669,23 @@ test "selection hands every link the configured timeout" {
         assert links[0].is_timed_out(GATE_T0)
         select_connection_idx(mut links, .None, GATE_T0, Settings { conn_timeout_ms: 12_000 })
         assert !links[0].is_timed_out(GATE_T0)
+    }
+}
+
+/// The only steady proof of a link that is held out is one keepalive echo a second. On a short round trip
+/// the backlog counts as stalled after that same second, and packets nobody acknowledges stay in it.
+test "a leftover backlog does not keep a healed link out" {
+    provide { std.Log.Null } {
+        let l = test_link(GATE_T0)
+        for i in 0..16u64 { l.rtt.update_estimate(5, GATE_T0 - 1_600 + i * 100) }
+        gate_stall(mut l, GATE_T0)
+        gate_latch(mut l, GATE_T0)
+        assert l.stall_latched()
+        for ms in 0..3_000u64 {
+            if ms % 1_010 == 0 { l.last_ack_or_rtt_sample_ms = GATE_T0 + 100 + ms }
+            gate_latch(mut l, GATE_T0 + 100 + ms)
+            if !l.stall_latched() { break }
+        }
+        assert !l.stall_latched()
     }
 }

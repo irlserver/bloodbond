@@ -10,6 +10,7 @@ pub struct Tuning {
     pub stall_min_in_flight: Option<i32> = .None
     pub stall_ack_stale_ms: Option<u64> = .None
     pub conn_timeout_ms: Option<u64> = .None
+    pub no_rehome: Option<bool> = .None
     pub listen_addr: Option<std.sys.IpAddr> = .None
 }
 
@@ -23,7 +24,6 @@ pub struct CliOptions {
     pub control_socket: Option<str> = .None
     pub priority_bind: Option<std.sys.SocketAddr> = .None
     pub metrics_bind: Option<std.sys.SocketAddr> = .None
-    pub no_rehome: bool = false
     pub tuning: Tuning = Tuning {}
 }
 
@@ -176,7 +176,7 @@ priv fn ArgReader.switch_on(mut r: ArgReader, flag: Flag) fails { ArgStop } {
     r.claim(flag)?
     if flag == .NoQuality { r.options.tuning.no_quality = .Some(true) }
     if flag == .NoStallDeselect { r.options.tuning.no_stall_deselect = .Some(true) }
-    if flag == .NoRehome { r.options.no_rehome = true }
+    if flag == .NoRehome { r.options.tuning.no_rehome = .Some(true) }
 }
 
 priv fn ArgReader.store_positional(mut r: ArgReader, index: u64, text: str) fails { ArgStop } {

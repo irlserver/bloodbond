@@ -23,6 +23,8 @@ priv struct ListHead { at: u64 = 0 }
 priv fn bind_to_interface_of(
     fd: std.os.Fd, ip: std.sys.IpAddr,
 ) needs { NetSys, std.Log } fails { SocketFailure } {
+    // An IPv4-mapped source gets an IPv4 socket, and interfaces list it as an IPv4 address.
+    let ip = canonical_ip(ip)
     let address = ip.text()
     let name = try { interface_name_for_ip(ip)? } catch {
         f => fail f.within("no interface carries uplink address $address")

@@ -13,7 +13,8 @@ priv const LOOKUP_TIMEOUT_MS: u64 = 3_000
 pub enum LookupPurpose {
     Startup
     Rehome
-    Reload
+    /// For a reload. The number tells the answer apart from one for an older list.
+    Reload { number: u64 }
     /// Whether the receiver's name still leads to the address an uplink is `pinned` to.
     Drift { pinned: std.sys.SocketAddr }
 }
@@ -21,7 +22,7 @@ pub enum LookupPurpose {
 /// Only the lookups that a stalled bond waits for have to give up.
 fn LookupPurpose.deadline_ms(p: LookupPurpose, now_ms: u64) -> Option<u64> {
     match p {
-        .Rehome | .Reload => .Some(now_ms.saturating_add(LOOKUP_TIMEOUT_MS))
+        .Rehome | .Reload { .. } => .Some(now_ms.saturating_add(LOOKUP_TIMEOUT_MS))
         .Startup | .Drift { .. } => .None
     }
 }

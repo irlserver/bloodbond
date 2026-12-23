@@ -53,6 +53,31 @@ test "a datagram from the receiver does not rescue a link that waits to register
     }
 }
 
+/// Anyone can send these to an uplink's port. As a sign of life they would keep a dead link from being
+/// repaired.
+test "a REG3 or REG_ERR nobody asked for is no sign of life" {
+    for packet in [REG_TEST_REG3, REG_TEST_ERR] {
+        let l = test_link(1_000)
+        let b = Inbox.new()
+        let got = b.read(mut l, packet, 2_000)
+        assert l.last_received == .Some(1_000) && l.connected
+        assert !got.forward_to_client && !got.registration_due
+    }
+}
+
+test "the answers of a handshake ask for the next registrations" {
+    let l = test_link(1_000)
+    l.connected = false
+    let b = Inbox.new()
+    let got = b.read(mut l, REG_TEST_NGP, 2_000)
+    assert got.registration_due && !got.new_group
+    let got = b.read(mut l, wire.reg2([1; 256]), 2_010)
+    assert got.registration_due && got.new_group
+    let _ = provide { std.Log.Null } { b.reg.packet_for(l.conn_id) }
+    assert !b.read(mut l, REG_TEST_REG3, 2_020).registration_due
+    assert l.connected
+}
+
 test "a datagram too short to have a type changes nothing" {
     let l = test_link(1_000)
     let b = Inbox.new()

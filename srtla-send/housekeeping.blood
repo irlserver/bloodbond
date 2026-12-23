@@ -15,14 +15,13 @@ pub fn Uplinks.housekeeping(
     mut lookups: Lookups,
     mut gate: RehomeGate,
     mut outage_since: Option<u64>,
-    classic: bool,
+    settings: bond.Settings,
     now_ms: u64,
 ) needs { UplinkIo } {
-    u.registration.clear_pending_if_timed_out(now_ms)
-    u.finish_probing(now_ms)
-    for i in 0..u.links.len() { u.tend_link(mut poller, mut lookups, i, classic, now_ms) }
-    u.registration.update_active_connections(u.links)
-    u.drive_registration(now_ms)
+    let ids = [l.conn_id for l in u.links]
+    u.registration.check_timeouts(ids, now_ms)
+    for i in 0..u.links.len() { u.tend_link(mut poller, mut lookups, i, settings, now_ms) }
+    u.count_answered(now_ms)
 
     if u.links.any({ l => !l.is_timed_out(now_ms) }) {
         outage_since = .None
@@ -75,40 +74,26 @@ priv fn housekeeping_log(level: std.log.Level, text: str) needs { std.Log } {
     std.Log.log(level, HOUSEKEEPING_LOG, text)
 }
 
-/// Gives the link that won the probing a fresh grace period to register in.
-priv fn Uplinks.finish_probing(mut u: Uplinks, now_ms: u64) needs { std.Log } {
-    if !u.registration.is_probing() { return }
-    u.registration.check_probing_complete(now_ms)
-    if u.registration.is_probing() { return }
-    let .Some(winner) = u.registration.selected_conn_id() else { return }
-    let .Some(i) = u.index_of(winner) else { return }
-    u.links[i].reset_startup_grace(now_ms)
-    housekeeping_log(.Debug, "${u.links[i].label}: Reset grace period after being selected for initial registration")
-}
-
+/// Rebuilds link `i` if it is dead, registers it if the receiver does not answer it, and keeps it alive.
 priv fn Uplinks.tend_link(
     mut u: Uplinks,
     mut poller: std.sys.Poller,
     mut lookups: Lookups,
     i: u64,
-    classic: bool,
+    settings: bond.Settings,
     now_ms: u64,
 ) needs { UplinkIo } {
-    if u.links[i].is_timed_out(now_ms) {
-        if u.links[i].try_begin_reconnect(now_ms) {
-            u.reconnect(mut poller, mut lookups, i, now_ms)
-            u.register_again(i, now_ms)
-        } else if u.links[i].try_begin_probe(now_ms) {
-            u.probe_dead_link(i, now_ms)
-        } else if std.Log.enabled(.Debug, HOUSEKEEPING_LOG) {
-            housekeeping_log(.Debug, "${u.links[i].label} timed out but in retry interval")
-        }
-        return
+    let timed_out = u.links[i].check_timeout(settings.conn_timeout_ms, now_ms)
+    let answer_due = u.registration.is_answer_due(u.links[i].conn_id, now_ms)
+    if timed_out && !answer_due && u.links[i].try_begin_reconnect(now_ms) {
+        u.reconnect(mut poller, mut lookups, i, now_ms)
     }
-    u.refresh_silent_link(i, now_ms)
-    if u.links[i].housekeeping_tick(classic, now_ms) is .Some(keepalive) {
-        u.send_quietly(u.links[i].conn_id, keepalive, now_ms)
-    }
+    // Before the keepalive, so that its echo proves a repaired link at once.
+    if !u.links[i].is_answered(now_ms) { u.send_registration(i, now_ms) }
+    if timed_out { return }
+    let .Some(keepalive) = u.links[i].housekeeping_tick(settings.mode.is_classic(), now_ms) else { return }
+    // One that is lost needs nothing, because the next tick sends another.
+    let _ = try u.sockets[i].send(keepalive, now_ms)
 }
 
 priv fn Uplinks.reconnect(mut u: Uplinks, mut poller: std.sys.Poller, mut lookups: Lookups, i: u64, now_ms: u64) needs { UplinkIo } {
@@ -127,77 +112,4 @@ priv fn Uplinks.reconnect(mut u: Uplinks, mut poller: std.sys.Poller, mut lookup
             u.recover(i)
         }
     }
-}
-
-/// Registers a link on its new socket. While another link waits for its REG2 there is no bond id to
-/// register with yet, so this one waits too.
-priv fn Uplinks.register_again(mut u: Uplinks, i: u64, now_ms: u64) needs { UplinkIo } {
-    let conn_id = u.links[i].conn_id
-    let label: str = u.links[i].label.clone()
-    match u.registration.pending_reg2_conn() {
-        .Some(waiting) if waiting == conn_id => {
-            housekeeping_log(.Info, "$label marked for recovery; re-sending REG1")
-            let packet = u.registration.build_reg1_for(conn_id, now_ms)
-            try { u.sockets[i].send(packet, now_ms)? } catch {
-                e => housekeeping_log(.Warn, "Failed to send REG1 to $label: ${e.debug_text()}")
-            }
-        }
-        .Some(_) => housekeeping_log(.Debug, "$label timed out but another uplink is awaiting REG2; deferring")
-        .None => {
-            housekeeping_log(.Info, "$label marked for recovery; re-sending REG2")
-            let packet = u.registration.build_reg2(conn_id)
-            try { u.sockets[i].send(packet, now_ms)? } catch {
-                e => housekeeping_log(.Warn, "Failed to send REG2 to $label: ${e.debug_text()}")
-            }
-        }
-    }
-}
-
-/// Between slow rebuilds, tries the registration on the socket the link already has, so a link that
-/// is back is used within about a second.
-///
-/// Only REG2, and only while no handshake is pending. Repeating REG1 would keep moving the deadline
-/// for its answer, and a dead link would then hold the handshake for ever.
-priv fn Uplinks.probe_dead_link(mut u: Uplinks, i: u64, now_ms: u64) needs { UplinkIo } {
-    if u.registration.pending_reg2_conn() is .Some { return }
-    let packet = u.registration.build_reg2(u.links[i].conn_id)
-    housekeeping_log(.Debug, "${u.links[i].label} still timed out; probing with a registration")
-    try { u.sockets[i].send(packet, now_ms)? } catch {
-        e => housekeeping_log(.Debug, "Failed to probe ${u.links[i].label}: ${e.debug_text()}")
-    }
-}
-
-/// Names a silent link to the receiver again, in case a NAT has given it a new outside address. Goes
-/// out before the keepalive, so that the echo proves the link right away.
-///
-/// Not while a REG1 is unanswered: its answer changes the id of the bond.
-priv fn Uplinks.refresh_silent_link(mut u: Uplinks, i: u64, now_ms: u64) needs { UplinkIo } {
-    if u.registration.pending_reg2_conn() is .Some || !u.links[i].try_begin_refresh(now_ms) { return }
-    housekeeping_log(.Debug, "${u.links[i].label} is silent; re-sending its registration")
-    let packet = u.registration.build_reg2(u.links[i].conn_id)
-    try { u.sockets[i].send(packet, now_ms)? } catch {
-        e => housekeeping_log(.Debug, "Failed to refresh ${u.links[i].label}: ${e.debug_text()}")
-    }
-}
-
-priv fn Uplinks.drive_registration(mut u: Uplinks, now_ms: u64) needs { UplinkIo } {
-    let sends = u.registration.reg_driver_pending_sends(u.links, now_ms)
-    if sends.reg1 is .Some((conn_id, packet)) && u.index_of(conn_id) is .Some(i) {
-        try { u.sockets[i].send(packet, now_ms)? } catch {
-            e => housekeeping_log(.Warn, "Failed to send REG1 to uplink ${std.text.fmt_hex_u64(conn_id, 0)}: ${e.debug_text()}")
-        }
-    }
-    let .Some(packet) = sends.broadcast_reg2 else { return }
-    for i in 0..u.sockets.len() {
-        try {
-            u.sockets[i].send(packet, now_ms)?
-            housekeeping_log(.Debug, "REG2 → uplink #$i sent")
-        } catch { _ => {} }
-    }
-}
-
-/// Sends a packet whose loss the protocol already allows for.
-pub fn Uplinks.send_quietly(mut u: Uplinks, conn_id: u64, packet: [u8], now_ms: u64) needs { UplinkIo } {
-    let .Some(i) = u.index_of(conn_id) else { return }
-    try { u.sockets[i].send(packet, now_ms)? } catch { _ => {} }
 }

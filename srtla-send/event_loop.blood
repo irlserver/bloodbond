@@ -37,6 +37,8 @@ priv linear struct Sender {
     rehome: RehomeGate
     outage_since: Option<u64> = .None
     reload: Reload = .Idle
+    /// Counts the lookups made for reloads.
+    reload_lookups: u64 = 0
     paused: Vec<Paused> = []
     next_tick_ms: u64
     ticks_to_status: u64 = TICKS_PER_STATUS
@@ -254,6 +256,7 @@ priv fn Sender.do_what_is_due(mut s: Sender, mut poller: std.sys.Poller, clock: 
     while s.lookups.finished(now_ms) is .Some(result) { s.use_answer(move result, mut poller, now_ms)? }
     s.side.catch_up(mut poller, mut s.shared, now_ms)
     if !s.paused.is_empty() { s.resume_paused(mut poller, now_ms) }
+    if s.starting is .None { s.apply_reload(mut poller, now_ms) }
     if s.starting is .None && now_ms >= s.next_tick_ms {
         s.tick(mut poller, now_ms)
         // Counted from when this tick ran, so a late one is not followed by a burst.
@@ -279,15 +282,31 @@ priv fn Sender.use_answer(mut s: Sender, move result: LookupResult, mut poller: 
             let fresh = (move result).answer() ?? []
             s.uplinks.finish_rehome(mut poller, mut s.rehome, mut s.outage_since, fresh, now_ms)
         }
-        .Reload => {
+        .Reload { number: answered } => {
             let fresh = (move result).answer() ?? []
-            // A newer list may have been queued meanwhile. It is applied as a whole instead.
+            // A newer list replaces one that still waits, and has a lookup of its own.
             match std.mem.replace(mut s.reload, .Idle) {
-                .WaitingForLookup { joining } => s.uplinks.join(mut poller, joining, fresh, now_ms)
+                .WaitingForLookup { entries, number } if number == answered => {
+                    s.uplinks.apply_list(mut poller, entries, fresh, now_ms)
+                }
                 other => { s.reload = move other }
             }
         }
     }
+}
+
+/// Applies a list that was just read, or first looks up the receiver if the list needs that. The lookup
+/// runs beside the loop, because one that hangs would stop the stream.
+priv fn Sender.apply_reload(mut s: Sender, mut poller: std.sys.Poller, now_ms: u64) needs { SenderIo } {
+    if !(s.reload is .Queued { .. }) { return }
+    let .Queued { entries } = std.mem.replace(mut s.reload, .Idle) else { return }
+    if !s.uplinks.needs_lookup_for(entries) {
+        s.uplinks.apply_list(mut poller, entries, [], now_ms)
+        return
+    }
+    s.reload_lookups += 1
+    s.lookups.start(s.uplinks.host, s.uplinks.port, .Reload { number: s.reload_lookups }, now_ms)
+    s.reload = .WaitingForLookup { entries, number: s.reload_lookups }
 }
 
 /// Opens the links once the receiver's name has been looked up. All of them use the one answer, so
@@ -301,7 +320,6 @@ priv fn Sender.start_streaming(mut s: Sender, move result: LookupResult, mut pol
     let entries = std.mem.take(mut s.starting) ?? []
     let _ = s.uplinks.add(mut poller, entries, found, now_ms)
     if s.uplinks.links.is_empty() { fail StartupFailure { reasons: ["srtla_send failed", "no uplinks available"] } }
-    s.uplinks.start_probing(now_ms)
     let watched = try s.listener.register(mut poller)
     if watched is .Err { fail failed_to("bind local SRT UDP listener", "cannot watch the socket") }
     s.next_tick_ms = now_ms + TICK_MS
@@ -314,7 +332,7 @@ priv fn Sender.keep_house(mut s: Sender, mut poller: std.sys.Poller, now_ms: u64
         mut s.lookups
         mut s.rehome
         mut s.outage_since
-        s.shared.settings.mode.is_classic()
+        s.shared.settings
         now_ms
     )
 }
@@ -327,15 +345,6 @@ priv fn Sender.tick(mut s: Sender, mut poller: std.sys.Poller, now_ms: u64) need
     bond.apply_verdicts(mut s.uplinks.links, verdicts, caps)
     s.shared.stats = StatsSnapshot.collect(s.uplinks.links, s.shared.settings, .Some(verdicts), .Some(caps), now_ms)
     s.side.publish_stats(mut poller, s.shared.stats)
-
-    match std.mem.replace(mut s.reload, .Idle) {
-        .Queued { entries } => {
-            if s.uplinks.apply_list(mut poller, mut s.lookups, entries, now_ms) is .Some(joining) {
-                s.reload = .WaitingForLookup { joining }
-            }
-        }
-        other => { s.reload = move other }
-    }
 
     s.ticks_to_status -= 1
     if s.ticks_to_status == 0 {

@@ -1,9 +1,9 @@
-/// The rate the scheduler should aim to keep each link below.
+/// The rate each link should stay below, and whether it keeps losing packets.
 ///
 /// Each link has a target that climbs while its round trip is stable, holds while the round trip grows,
-/// and drops on loss. The target does not pace the link. It only steers traffic between links, and that
-/// is why loss has to be read with care: a weak radio loses a percent or two whatever is sent, and
-/// cutting the target cannot repair that. Three guards keep such a link from being cut to nothing:
+/// and drops on loss. The target is only reported in the statistics. What reaches the scheduler is
+/// whether the loss lasts. Loss has to be read with care: a weak radio loses a percent or two whatever is
+/// sent, and cutting the target cannot repair that. Three guards keep such a link from being cut to nothing:
 ///
 /// - A link that carries little cannot have caused its loss, so it never backs off.
 /// - The target never drops below what the link is delivering. Measured throughput does not follow a

@@ -60,12 +60,28 @@ test "the classic score carries the weight" {
     assert l.classic_weighted_score() == -1
 }
 
-test "the enhanced score carries the phase and the ramp" {
+test "the enhanced score carries the weight, the phase and the ramp" {
     let l = test_link(1_000)
     assert l.effective_base_score(1_000) == 20_000.0
     l.phase = .Warming { rtt_probes: 0, entered_ms: 1_000 }
     assert l.effective_base_score(1_000) == 16_000.0
     l.phase = .Live
+    l.link_weight = 10
+    assert l.effective_base_score(1_000) == 200_000.0
+    l.link_weight = 1
     l.arm_rejoin_ramp(1_000, 2_000, true)
     assert l.effective_base_score(1_000) == 1_000.0
+}
+
+test "enhanced mode prefers the weighted link until it is full" {
+    provide { std.Log.Null } {
+        let links = test_links(2, 1_000_000)
+        links[0].link_weight = 10
+        links[0].window = 40_000
+        links[0].in_flight_packets = 5
+        assert select_connection_idx(mut links, .None, 1_000_000, Settings {}) == .Some(0)
+        let over = links[0].in_flight_cap() + 1
+        fill_path(mut links[0], over)
+        assert select_connection_idx(mut links, .None, 1_000_000, Settings {}) == .Some(1)
+    }
 }

@@ -8,7 +8,17 @@ pub const LINK_WEIGHT_FULL_ABOVE_WINDOW: i32 = 20 * wire.WINDOW_MULT
 /// At or below this window the weight is ignored, because the link is congested.
 pub const LINK_WEIGHT_NONE_AT_OR_BELOW_WINDOW: i32 = 10 * wire.WINDOW_MULT
 
-/// What `weight` multiplies the classic score of a link with this window by. Between the two window
+/// Packets a link may have on its path, in multiples of what it delivers in a round trip. The slack is
+/// for bursts, and it is what lets the rate grow.
+priv const IN_FLIGHT_CAP_MULT: f64 = 1.5
+/// Shortest round trip the cap is worked out for. The receiver's ACKs come in steps that are longer
+/// than a very short round trip.
+priv const IN_FLIGHT_CAP_MIN_RTT_MS: f64 = 25.0
+/// Least the cap can be. A link without a measured rate starts with that, and it bounds the burst onto a
+/// link that comes back.
+pub const IN_FLIGHT_CAP_MIN_PACKETS: i32 = 16
+
+/// What `weight` multiplies the score of a link with this window by. Between the two window
 /// limits it fades linearly from the weight to 1. A weight of 1 changes nothing at any window.
 @inline
 pub fn link_weight_multiplier(window: i32, weight: u8) -> f32 {
@@ -40,13 +50,42 @@ pub fn Link.set_link_weight(mut l: Link, weight: u8) -> Option<u8> {
     .Some(before)
 }
 
-/// The window divided by the packets in flight plus one, or -1 for a link that is not registered.
-/// Queued packets count as in flight, so the score drops with every packet and not with every batch.
+/// Packets given to the link that are not acknowledged: those in flight and those still queued. The
+/// score therefore drops with every packet and not with every batch.
+@inline
+pub fn Link.load_packets(l: Link) -> i32 { l.in_flight_packets.saturating_add(l.batch.queued_count()) }
+
+/// The most packets the link may have on its path before it is full: what it delivers in a round trip,
+/// with some slack.
+///
+/// It follows what the link delivers and not what it was sent, so a slow link cannot earn a large cap by
+/// being given too much. It never holds back a link that was idle: every round trip that fills the cap
+/// raises the rate, and with it the cap.
+@inline
+pub fn Link.in_flight_cap(l: Link) -> i32 {
+    let round_trip_s = l.rtt.rtt_min_ms.max(IN_FLIGHT_CAP_MIN_RTT_MS) / 1000.0
+    let packets = (l.delivery.pps() * round_trip_s * IN_FLIGHT_CAP_MULT).to_i32()
+    std.num.clamp(packets, IN_FLIGHT_CAP_MIN_PACKETS, ON_PATH_MAX.to_i32() - 1)
+}
+
+/// Packets given to the link that its own feedback does not show as arrived or lost.
+///
+/// Feedback from other links does not lower it, unlike `load_packets`, so it also sees the queue of a
+/// slow link whose packets another link has delivered meanwhile.
+@inline
+pub fn Link.packets_on_path(l: Link) -> i32 {
+    l.delivery.packets_on_path().saturating_add(l.batch.queued_count())
+}
+
+/// Whether the link is full.
+@inline
+pub fn Link.is_over_in_flight_cap(l: Link) -> bool { l.packets_on_path() > l.in_flight_cap() }
+
+/// The window divided by the load plus one, or -1 for a link that is not registered.
 @inline
 pub fn Link.get_score(l: Link) -> i32 {
     if !l.connected { return -1 }
-    let in_flight = l.in_flight_packets.saturating_add(l.batch.queued_count())
-    l.window / std.num.max(in_flight.saturating_add(1), 1)
+    l.window / std.num.max(l.load_packets().saturating_add(1), 1)
 }
 
 /// The score classic mode ranks links by.
@@ -57,8 +96,8 @@ pub fn Link.classic_weighted_score(l: Link) -> i32 {
     (score.to_f32() * link_weight_multiplier(l.window, l.link_weight)).to_i32()
 }
 
-/// The score enhanced mode starts from, before quality.
+/// The score enhanced mode starts from, before quality and room.
 @inline
 pub fn Link.effective_base_score(l: Link, now_ms: u64) -> f64 {
-    l.get_score().to_f64() * l.phase.weight() * l.rejoin_ramp_multiplier(now_ms)
+    l.get_score().to_f64() * link_weight_multiplier(l.window, l.link_weight).to_f64() * l.phase.weight() * l.rejoin_ramp_multiplier(now_ms)
 }

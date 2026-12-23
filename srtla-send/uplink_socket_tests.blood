@@ -20,13 +20,13 @@ priv fn loopback_uplink(
 }
 
 /// `sizes[i]` bytes of value `i`, for each packet.
-priv fn batch_of(sizes: [u64]) -> bond.Drained {
+priv fn batch_of(sizes: [u64]) -> bond.Batch {
     let batch = bond.Batch.new()
     for i in 0..sizes.len {
         let packet: Vec<u8> = Vec.filled(sizes[i], i.to_u8())
         let _ = batch.queue_packet(packet, .None, 0)
     }
-    provide { std.Log.Null } { batch.drain(0) }
+    batch
 }
 
 /// Every datagram that arrives until `n` have, each as its length and first byte.
@@ -92,9 +92,9 @@ test "a batch longer than one system call arrives whole and in order" {
         defer receiver.close()
         let s = loopback_uplink(receiver, 1)?
         defer s.close()
-        s.send_batch(batch_of([]), 5)?
+        assert s.send_batch(batch_of([]).queued(), 5)? == 0
         assert s.last_sent_ms == .None
-        s.send_batch(batch_of(Vec.filled<u64>(70, 1316)), 90)?
+        assert s.send_batch(batch_of(Vec.filled<u64>(70, 1316)).queued(), 90)? == 70
         assert s.last_sent_ms == .Some(90)
         assert receive_all(receiver, 70)? == [(1316, i.to_u8()) for i in 0..70]
     }
@@ -107,7 +107,7 @@ test "a batch through a send buffer that holds two packets arrives whole" {
         let s = loopback_uplink(receiver, 1)?
         defer s.close()
         std.os.set_option(s.fd, std.os.SOL_SOCKET, SO_SNDBUF_OPTION, 4_096)?
-        s.send_batch(batch_of(Vec.filled<u64>(40, 1316)), 1)?
+        assert s.send_batch(batch_of(Vec.filled<u64>(40, 1316)).queued(), 1)? == 40
         assert receive_all(receiver, 40)?.len() == 40
     }
 }
@@ -121,7 +121,7 @@ test "one receive brings at most a batch, and the poller keeps reporting the res
         receiver.register(mut poller)?
         let s = loopback_uplink(receiver, 1)?
         defer s.close()
-        s.send_batch(batch_of(Vec.filled<u64>(DATAGRAM_BATCH + 3, 10)), 1)?
+        assert s.send_batch(batch_of(Vec.filled<u64>(DATAGRAM_BATCH + 3, 10)).queued(), 1)? == DATAGRAM_BATCH + 3
         let inbox = ReceiveBatch.new()
         let events: Vec<std.sys.PollEvent> = []
         let total: u64 = 0
@@ -142,7 +142,7 @@ test "a datagram longer than an MTU is cut, and an empty one counts" {
         defer receiver.close()
         let s = loopback_uplink(receiver, 1)?
         defer s.close()
-        s.send_batch(batch_of([1500, 1501, 4000, 0, 7]), 1)?
+        assert s.send_batch(batch_of([1500, 1501, 4000, 0, 7]).queued(), 1)? == 5
         assert receive_all(receiver, 5)? == [(1500, 0), (1500, 1), (1500, 2), (0, 0), (7, 4)]
     }
 }
@@ -154,7 +154,7 @@ test "a batch that breaks says how much got away, and that much counts as sent" 
         let s = loopback_uplink(receiver, 1)?
         defer s.close()
         let why = os_error_text(std.os.EMSGSIZE)
-        let said = try { s.send_batch(batch_of([10, 10, 70_000, 10]), 8)?; "" } catch { e => e.text() }
+        let said = try { let _ = s.send_batch(batch_of([10, 10, 70_000, 10]).queued(), 8)?; "" } catch { e => e.text() }
         assert said == "2 of 4 datagrams sent before the socket failed: $why"
         assert s.last_sent_ms == .Some(8)
         assert receive_all(receiver, 2)?.len() == 2

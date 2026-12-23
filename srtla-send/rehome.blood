@@ -72,9 +72,8 @@ pub fn Uplinks.rehome(
         "re-homing the whole bond: ${u.host} no longer resolves to ${pinned[0]} and every uplink has been down for ${dead_for_ms}ms; moving ${u.links.len()} uplink(s) to [$answers] and re-registering from scratch"
     )
     u.repoint(mut poller, fresh)
-    u.rebuild_all(mut poller, now_ms)
     u.registration.reset_for_rehome(random_tail())
-    u.start_probing(now_ms)
+    u.rebuild_all(mut poller, now_ms)
     gate.moves += 1
     true
 }
@@ -96,10 +95,16 @@ priv fn Uplinks.repoint(mut u: Uplinks, mut poller: std.sys.Poller, fresh: [std.
     }
 }
 
+/// Gives every link a socket to the new address and registers it.
 priv fn Uplinks.rebuild_all(mut u: Uplinks, mut poller: std.sys.Poller, now_ms: u64) needs { UplinkIo } {
     for i in 0..u.links.len() {
+        // Without this the next tick could replace the new socket while the answer to its first REG2 is on
+        // its way.
+        let label = u.links[i].label.clone()
+        u.links[i].reconnection.record_attempt(label, now_ms)
         try {
             u.rebuild_socket(mut poller, i, now_ms)?
+            u.send_registration(i, now_ms)
         } catch {
             e => {
                 std.Log.log(
@@ -108,14 +113,9 @@ priv fn Uplinks.rebuild_all(mut u: Uplinks, mut poller: std.sys.Poller, now_ms: 
                     "${u.links[i].label}: failed to rebuild socket for re-home (${e.text()}); leaving it to the reconnect path, which will dial the re-homed address"
                 )
                 u.recover(i)
+                // The old receiver may still answer this socket, and that would pull the bond back.
+                u.sockets[i].pause(mut poller)
             }
         }
-    }
-}
-
-/// Times every link before the first REG1. A probe that cannot be sent just goes unanswered.
-pub fn Uplinks.start_probing(mut u: Uplinks, now_ms: u64) needs { UplinkIo } {
-    for (conn_id, packet) in u.registration.start_probing(mut u.links, random_id(), now_ms) {
-        u.send_quietly(conn_id, packet, now_ms)
     }
 }

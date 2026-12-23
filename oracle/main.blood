@@ -27,6 +27,9 @@ priv fn scenario(seed: u64) -> (Sim, u64) needs { std.Log } {
         let dies = rng.below(3) == 0
         let from = START_MS + 5000 + rng.below(20_000)
         let to = from + 300 + rng.below(12_000)
+        let fills = rng.below(3) == 0
+        let full_from = START_MS + 5000 + rng.below(40_000)
+        let full_to = full_from + 300 + rng.below(6_000)
         paths.push(Path {
             rtt: 10 + rng.below(if i % 2 == 0 { 120 } else { 900 })
             loss: if rng.below(2) == 0 { 0 } else { rng.below(120) }
@@ -34,6 +37,8 @@ priv fn scenario(seed: u64) -> (Sim, u64) needs { std.Log } {
             dead_from: if dies { from } else { u64.MAX }
             dead_to: if dies { to } else { 0 }
             jitter: rng.below(30)
+            full_from: if fills { full_from } else { u64.MAX }
+            full_to: if fills { full_to } else { 0 }
         })
     }
     let budgets: [u32; 3] = [0, 500, 2000]
@@ -86,23 +91,18 @@ priv fn housekeeping(mut s: Sim, mut epoch: u64, now: u64) needs { std.Log, std.
     for i in 0..s.links.len() {
         let up = !s.paths[i].dead(now)
         let rtt = s.paths[i].rtt
-        if s.links[i].is_timed_out(now) {
-            if s.links[i].try_begin_reconnect(now) {
-                epoch += 1
-                s.links[i].reset_for_reconnect(now, epoch)
-                s.tracker.remove_connection(s.links[i].conn_id)
-                if up { s.at(now + rtt, .Reg3 { link: i }) }
-                std.sys.Stdio.write_out("  reconnect $i\n")?
-            } else if s.links[i].try_begin_probe(now) {
-                if up { s.at(now + rtt, .Reg3 { link: i }) }
-                std.sys.Stdio.write_out("  probe $i\n")?
-            }
-            continue
+        let timed_out = s.links[i].check_timeout(s.settings.conn_timeout_ms, now)
+        if timed_out && s.links[i].try_begin_reconnect(now) {
+            epoch += 1
+            s.links[i].reset_for_reconnect(now, epoch)
+            s.tracker.remove_connection(s.links[i].conn_id)
+            std.sys.Stdio.write_out("  reconnect $i\n")?
         }
-        if s.links[i].try_begin_refresh(now) {
+        if !s.links[i].is_answered(now) {
             if up { s.at(now + rtt, .Reg3 { link: i }) }
-            std.sys.Stdio.write_out("  refresh $i\n")?
+            std.sys.Stdio.write_out("  register $i\n")?
         }
+        if timed_out { continue }
         if s.links[i].housekeeping_tick(s.settings.mode.is_classic(), now) is .Some(keepalive) {
             std.sys.Stdio.write_out("  keepalive $i ${hex_text(keepalive[10..])}\n")?
             if up { s.at(now + rtt, .Echo { link: i, data: keepalive }) }
@@ -121,7 +121,7 @@ priv fn trace(s: Sim, step: u64, now: u64) needs { std.sys.Stdio } fails { std.s
         let l = s.links[i]
         let t = l.telemetry(now)
         line.push(
-            " | $i n ${s.counts[i]} win ${l.window} fl ${l.in_flight_packets} log ${l.packet_log.len()} probes ${l.probe_log.len()} naks ${l.pending_naks.len()} rtt ${t.rtt_ms} q ${t.bytes_sent_total} m ${l.quality_cache.multiplier}",
+            " | $i n ${s.counts[i]} win ${l.window} fl ${l.in_flight_packets} log ${l.packet_log.len()} probes ${l.probe_log.len()} naks ${l.pending_naks.len()} rtt ${t.rtt_ms} q ${t.bytes_sent_total} path ${l.packets_on_path()}",
         )
     }
     std.sys.Stdio.write_out("$line\n")?
@@ -153,7 +153,7 @@ priv fn run(seed: u64, seconds: u64, trace_from: u64) needs { std.Log, std.sys.S
         if flush_at != 0 && now >= flush_at {
             flush_at = 0
             for i in 0..count {
-                if s.links[i].has_batch_work() { s.flush(i, now) }
+                if s.links[i].has_queued_packets() { s.flush(i, now) }
             }
             for i in 0..count { s.links[i].expire_pending_naks(now) }
         }
@@ -176,7 +176,7 @@ priv fn run(seed: u64, seconds: u64, trace_from: u64) needs { std.Log, std.sys.S
                 if e.conn_id == l.conn_id { share = "${e.weak} ${e.reason.is_delay()} ${e.share_permille} ${e.threshold_permille}" }
             }
             std.sys.Stdio.write_out(
-                "  $i n ${s.counts[i]} win ${l.window} fl ${l.in_flight_packets} up ${l.connected} rtt ${t.rtt_ms} min ${t.rtt_min_ms} vel ${t.rtt_velocity} jit ${t.rtt_jitter_ms} stable ${t.rtt_stable} est ${t.estimated_rtt_ms} at ${t.last_rtt_measurement_ms} qb ${t.queue_building_suspected} nak ${t.nak_count} burst ${t.nak_burst_count} since ${age(t.time_since_last_nak_ms)} bps ${t.bitrate_bps} bytes ${t.bytes_sent_total} score ${t.base_score} regime ${t.batch_regime.name()} stall ${t.stall_latched} ${t.stall_gate_events} sil ${t.silence_pulls} sole ${t.sole_carrier} ${t.sole_carrier_excluded} ${t.sole_carrier_elections} q ${t.data_packets_queued_total} a ${t.srtla_ack_entries_total} age ${age(t.last_srtla_ack_age_ms)} w ${l.phase.weight()} cc ${k.state.name()} ${k.climb_mode.name()} ${k.target_bps} ${k.rtt_ewma_ms} ${k.rtt_var_ms} ${k.rtt_min_ms} ${k.loss_permille} ${k.loss_ewma} ${k.loss_degraded} weak $share\n",
+                "  $i n ${s.counts[i]} win ${l.window} fl ${l.in_flight_packets} up ${l.connected} rtt ${t.rtt_ms} min ${t.rtt_min_ms} vel ${t.rtt_velocity} jit ${t.rtt_jitter_ms} stable ${t.rtt_stable} est ${t.estimated_rtt_ms} at ${t.last_rtt_measurement_ms} qb ${t.queue_building_suspected} nak ${t.nak_count} burst ${t.nak_burst_count} since ${age(t.time_since_last_nak_ms)} bps ${t.bitrate_bps} bytes ${t.bytes_sent_total} score ${t.base_score} regime ${t.batch_regime.name()} stall ${t.stall_latched} ${t.stall_gate_events} sil ${t.silence_pulls} sole ${t.sole_carrier} ${t.sole_carrier_excluded} ${t.sole_carrier_elections} q ${t.data_packets_queued_total} a ${t.srtla_ack_entries_total} age ${age(t.last_srtla_ack_age_ms)} w ${l.phase.weight()} cc ${k.state.name()} ${k.climb_mode.name()} ${k.target_bps} ${k.rtt_ewma_ms} ${k.rtt_var_ms} ${k.rtt_min_ms} ${k.loss_permille} ${k.loss_ewma} ${k.loss_degraded} path ${l.packets_on_path()} cap ${l.in_flight_cap()} due ${l.unproven_sends} weak $share\n",
             )?
         }
     }

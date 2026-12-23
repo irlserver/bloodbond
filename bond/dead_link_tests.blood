@@ -2,8 +2,7 @@
 namespace bond
 
 const SIM_ALIVE: SimPath = .Alive { loss: 0 }
-/// Rates, in packets a second, at which a dead link reaches the count of unproven sends before the
-/// shortest staleness is over: about 0.7 Mbit/s and up.
+/// Packets a second: about 0.7 Mbit/s and up.
 const SIM_RATES: [u64; 3] = [67, 100, 400]
 
 /// The first link fails after 20 s and heals after `heal_ms`.
@@ -19,8 +18,16 @@ fn sim_lossy(loss: [u32; 2]) -> [SimStep; 2] {
     ]
 }
 
-/// Whether the cut link got its last packet by `limit_ms` after the cut.
-fn sim_fed_at_most(o: SimOutcome, limit_ms: u64) -> bool { (o.last_payload_ms ?? 0) <= limit_ms }
+/// A slow stream fills a dead link up to its in-flight cap, and it gets nothing more. That can be too few
+/// packets for the stall guard to hold it out.
+fn sim_stopped_when_full(o: SimOutcome) -> bool {
+    o.payload_while_cut <= IN_FLIGHT_CAP_MIN_PACKETS.to_u64() + 1
+}
+
+/// Whether the cut link got its last packet by `limit_ms` after the cut, or filled up.
+fn sim_fed_at_most(o: SimOutcome, limit_ms: u64) -> bool {
+    (o.last_payload_ms ?? 0) <= limit_ms || sim_stopped_when_full(o)
+}
 
 test "a dead path gets no more packets after 1600 ms, and the receiver misses nothing" {
     provide { std.Log.Null } {
@@ -28,7 +35,7 @@ test "a dead path gets no more packets after 1600 ms, and the receiver misses no
             for rate in SIM_RATES {
                 let s = DeadLinkSim.new([7, 7], seed ^ rate)
                 let o = s.run(rate, 70_000, sim_cut(path, 50_000), 0)
-                assert o.gated_after_ms is .Some(_)
+                assert o.gated_after_ms is .Some(_) || sim_stopped_when_full(o)
                 assert sim_fed_at_most(o, 1_600)
                 assert s.receiver_drops == 0
             }
@@ -50,14 +57,24 @@ test "a link that is held out gets no packet, new or resent, while it is dead" {
 
 test "a path that heals before its link times out is let back in once, after the dwell" {
     provide { std.Log.Null } {
+        let held_out: u64 = 0
         for path in [SimPath.DeadInbound, .Blackhole] {
-            for rate in SIM_RATES {
+            for rate in [67u64, 100, 400, 1_000] {
                 let s = DeadLinkSim.new([7, 7], 0x5eed_0004 ^ rate)
-                let back_ms = s.run(rate, 60_000, sim_cut(path, 28_000), 0).readmitted_after_ms ?? 0
+                let o = s.run(rate, 60_000, sim_cut(path, 28_000), 0)
+                assert s.receiver_drops == 0
+                if o.gated_after_ms is .None {
+                    assert sim_stopped_when_full(o)
+                    continue
+                }
+                held_out += 1
+                let back_ms = o.readmitted_after_ms ?? 0
                 assert back_ms >= 2_000 && back_ms <= 4_000
-                assert s.links[0].stall_gate_events == 1 && s.receiver_drops == 0
+                assert s.links[0].stall_gate_events == 1
             }
         }
+        // Otherwise no run tested the way back.
+        assert held_out > 0
     }
 }
 
@@ -76,22 +93,22 @@ test "either link of an uneven and jittery pair is caught when it dies" {
     }
 }
 
-/// At low rates the count of unproven sends sets the pace. A link that selection had mostly given up
-/// on may then still get a stray packet until it times out, so only that trickle is bounded.
+/// At low rates the link fills up to its in-flight cap or is held out. The last packets before that are slow
+/// to come because it has lost most of its score, so only that trickle is bounded.
 test "at low rates a dead link gets at most a trickle after five seconds" {
     provide { std.Log.Null } {
         for rtt_ms in [[30u64, 30], [7, 25]] {
             for path in [SimPath.DeadInbound, .Blackhole] {
                 for rate in [20u64, 30, 40, 50] {
-                    let fresh: u64 = 0
+                    let all: u64 = 0
                     let late: u64 = 0
                     for seed in 0..8u64 {
                         let s = DeadLinkSim.jittered(rtt_ms, 0xdead ^ rate ^ seed << 20)
                         let o = s.run(rate, 40_000, [SimStep { at_ms: 20_000 + seed * 131, link: 0, path }], 0)
-                        fresh += o.fresh_while_cut
+                        all += o.payload_while_cut
                         late += o.payload_after_5s
                     }
-                    assert late * 10 <= fresh
+                    assert late * 10 <= all || all <= 8 * IN_FLIGHT_CAP_MIN_PACKETS.to_u64()
                 }
             }
         }
@@ -180,37 +197,35 @@ test "two links that lose a tenth each way on unequal round trips are held out a
     }
 }
 
-/// 40 packets a second over two sound links, except that nothing the receiver sends on the first gets
+/// `rate` packets a second over two sound links, except that nothing the receiver sends on the first gets
 /// back for `gap_ms` after 20 s, or none of its SRTLA ACKs.
-fn sim_return_gap(rtt_ms: [u64; 2], gap_ms: u64, acks_only: bool) -> DeadLinkSim needs { std.Log } {
+fn sim_return_gap(rtt_ms: [u64; 2], rate: u64, gap_ms: u64, acks_only: bool) -> DeadLinkSim needs { std.Log } {
     let s = DeadLinkSim.new(rtt_ms, 0x9a90 ^ gap_ms)
     let gap = SimSpan { from_ms: 20_000, to_ms: 20_000 + gap_ms }
     if acks_only { s.ack_gap[0] = gap } else { s.return_gap[0] = gap }
-    s.run(40, 50_000, [], 0)
+    s.run(rate, 50_000, [], 0)
     s
 }
 
 test "a link whose echoes arrive is not held out for missing SRTLA ACKs" {
     provide { std.Log.Null } {
         for gap_ms in [1_000u64, 3_000, 6_000] {
-            assert sim_return_gap([7, 25], gap_ms, true).never_held_out()
-            assert sim_return_gap([30, 30], gap_ms, true).never_held_out()
+            assert sim_return_gap([7, 25], 40, gap_ms, true).never_held_out()
+            assert sim_return_gap([30, 30], 40, gap_ms, true).never_held_out()
         }
     }
 }
 
-test "a live link that hears nothing back is held out once and rejoins when it does" {
+/// Without evidence that packets arrive the link fills up and gets no more, which is too few packets for the
+/// stall guard. It carries again as soon as the evidence is back.
+test "a live link that hears nothing back for a while is not held out" {
     provide { std.Log.Null } {
         for rtt_ms in [[7u64, 25], [30, 30]] {
-            for gap_ms in [500u64, 1_000] { assert sim_return_gap(rtt_ms, gap_ms, false).never_held_out() }
-            for gap_ms in [2_000u64, 3_000, 6_000] {
-                let s = sim_return_gap(rtt_ms, gap_ms, false)
-                assert s.held_spans[0].len() == 1 && s.held_spans[1].is_empty()
-                let held = s.held_spans[0][0]
-                assert held.from_ms >= 21_000 && held.from_ms < 21_000 + gap_ms
-                assert held.to_ms >= 21_500 + gap_ms && held.to_ms <= 23_000 + gap_ms
-                assert s.links[0].stall_gate_events == 1 && s.max_backoff == [1, 1]
-                assert s.receiver_drops == 0
+            for rate in [40u64, 200] {
+                for gap_ms in [500u64, 2_000, 6_000] {
+                    let s = sim_return_gap(rtt_ms, rate, gap_ms, false)
+                    assert s.never_held_out() && s.receiver_drops == 0
+                }
             }
         }
     }
@@ -251,6 +266,111 @@ test "packets overtaken on a slower link do not cost the fast one its place" {
             let s = DeadLinkSim.new([7, 60], 0x5eed_0006 ^ rate)
             s.run(rate, 60_000, [], 0)
             assert s.never_held_out()
+        }
+    }
+}
+
+/// What the receiver drops in 25 s at a latency that leaves room for only a few resends.
+fn sim_drops(mut s: DeadLinkSim, latency_ms: u64, rate: u64, steps: [SimStep]) -> u64 needs { std.Log } {
+    s.latency_ms = latency_ms
+    s.settings.negotiated_latency_ms = latency_ms.to_u32()
+    s.run(rate, 25_000, steps, 0)
+    s.receiver_drops
+}
+
+/// The dead link looks as good as before until the stall guard holds it out, which takes longer than this
+/// latency.
+test "a cut loses nothing at a short latency" {
+    provide { std.Log.Null } {
+        for path in [SimPath.DeadInbound, .Blackhole] {
+            for (latency_ms, rate) in [(200u64, 50u64), (200, 150), (300, 400), (500, 150)] {
+                let s = DeadLinkSim.jittered([30, 45], 0x7e5e ^ rate)
+                assert sim_drops(mut s, latency_ms, rate, [SimStep { at_ms: 15_000, link: 0, path }]) == 0
+            }
+        }
+    }
+}
+
+/// Its keepalive echoes keep it in the bond.
+test "a link that drops only data loses nothing" {
+    provide { std.Log.Null } {
+        for rate in [50u64, 150, 400] {
+            let s = DeadLinkSim.jittered([30, 45], 0xbeef ^ rate)
+            assert sim_drops(mut s, 700, rate, [SimStep { at_ms: 10_000, link: 0, path: .DropsData }]) == 0
+        }
+    }
+}
+
+/// The second link takes 60 packets a second and drops the rest. The result depends a lot on the seed, so
+/// this looks at the average.
+test "an overloaded link loses little" {
+    provide { std.Log.Null } {
+        let lost: u64 = 0
+        for seed in 0..16u64 {
+            let s = DeadLinkSim.jittered([40, 60], 0x4e4e ^ 150 ^ seed << 20)
+            s.capacity[1] = 60
+            lost += sim_drops(mut s, 1_000, 150, sim_lossy([20, 0]))
+        }
+        assert lost * 100 <= 150 * 25 * 16
+    }
+}
+
+test "a dead link stays held out while the only other one pauses" {
+    provide { std.Log.Null } {
+        for rate in [100u64, 400] {
+            let steps: Vec<SimStep> = [SimStep { at_ms: 10_000, link: 0, path: SimPath.DeadInbound }]
+            for i in 0..5u64 {
+                let at_ms = 14_000 + i * 2_000
+                steps.push(SimStep { at_ms, link: 1, path: .Blackhole })
+                steps.push(SimStep { at_ms: at_ms + 500, link: 1, path: SIM_ALIVE })
+            }
+            let s = DeadLinkSim.jittered([30, 45], 0x1a7c ^ rate)
+            assert s.run(rate, 25_000, steps, 0).payload_after_gate == 0
+        }
+    }
+}
+
+/// The first link carries 140 packets a second at 30 ms. The other is late, with this capacity, round trip
+/// and longest queue.
+fn sim_beside_late(rate: u64, capacity: u64, rtt_ms: u64, queue_ms: f64) -> DeadLinkSim needs { std.Log } {
+    let s = DeadLinkSim.new([30, rtt_ms], 0x0f10 ^ rate)
+    s.capacity = [140, capacity]
+    s.queue_ms = [500.0, queue_ms]
+    s.resend_gap_ms = rtt_ms
+    s.run(rate, 60_000, [], 0)
+    s
+}
+
+/// An EDGE modem: 8 packets a second with a queue of 3 s. Its packets arrive over the first link before their
+/// own copies do, which must not make it look empty.
+test "a slow and late link gets no more than it delivers" {
+    provide { std.Log.Null } {
+        for rate in [110u64, 125, 135] {
+            let s = sim_beside_late(rate, 8, 600, 3_000.0)
+            assert s.receiver_drops == 0 && s.payload_sent[1] <= 8 * 60
+        }
+    }
+}
+
+test "a late link that delivers in time carries the overflow" {
+    provide { std.Log.Null } {
+        for rate in [200u64, 240] {
+            let s = sim_beside_late(rate, 140, 1_000, 500.0)
+            assert s.receiver_drops * 25 <= rate * 60
+            assert s.payload_sent[1] >= (rate - 140) * 60
+        }
+    }
+}
+
+test "two links near their limit send little twice" {
+    provide { std.Log.Null } {
+        for (capacity, rate) in [(140u64, 235u64), (280, 470), (560, 940)] {
+            let s = DeadLinkSim.new([30, 30], 0x2b2b ^ rate)
+            s.capacity = [capacity; 2]
+            s.queue_ms = [500.0; 2]
+            s.run(rate, 60_000, [], 0)
+            assert s.receiver_drops == 0
+            assert (s.payload_sent[0] + s.payload_sent[1]) * 100 <= rate * 60 * 105
         }
     }
 }

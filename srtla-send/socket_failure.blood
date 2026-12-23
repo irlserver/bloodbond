@@ -7,8 +7,8 @@ pub enum SocketFailure {
     Os { code: i32 }
     /// The cause, then the step it broke, then what that step was part of.
     Steps { chain: Vec<str> }
-    /// A batch stopped after `sent` of its `total` datagrams. No `code` means the kernel took none and said nothing.
-    Batch { sent: u64, total: u64, code: Option<i32> }
+    /// A batch stopped after `sent` of its `total` datagrams.
+    Batch { sent: u64, total: u64, code: i32 }
     /// A name lookup took longer than it may.
     TimedOut { after_ms: u64 }
 }
@@ -34,11 +34,7 @@ pub fn SocketFailure.text(f: SocketFailure) -> str {
         .Steps { chain } => chain[chain.len() - 1].clone()
         .TimedOut { after_ms } => "timed out after ${after_ms / 1_000}s"
         .Batch { sent, total, code } => {
-            let cause = match code {
-                .Some(c) => os_error_text(c)
-                .None => "sendmmsg accepted no datagrams"
-            }
-            "$sent of $total datagrams sent before the socket failed: $cause"
+            "$sent of $total datagrams sent before the socket failed: ${os_error_text(code)}"
         }
     }
 }

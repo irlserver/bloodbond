@@ -26,7 +26,7 @@ test "an ACK on a healthy link settles a held link's packets but leaves its prob
     provide { std.Log.Null } {
         let links = credit_links()
         links[1].queue_probe_packet(numbered_packet(4_243), 4_243, GATE_T0)
-        links[1].take_batch(GATE_T0)
+        flush_all(mut links[1], GATE_T0)
         links[1].register_packet(4_244, GATE_T0)
         credit_ack(mut links, SequenceTracker.new(), 0, [4_243, 4_244], GATE_T0)
         assert links[1].last_ack_or_rtt_sample_ms == 1 && links[1].in_flight_packets == 0

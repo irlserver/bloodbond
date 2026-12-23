@@ -3,19 +3,13 @@ namespace srtla_send
 
 const SENDER_LOG: str = "srtla_send::sender"
 
-/// New uplinks that wait for a lookup, because the bond has no address in their family yet.
-pub struct Joining {
-    entries: Vec<bond.UplinkEntry>
-    /// The bond's addresses from before the reload. They are taken before any link is removed, so a
-    /// list that replaces every address still reaches the receiver the bond is registered with.
-    pinned: Vec<std.sys.SocketAddr>
-}
-
 pub enum Reload {
     Idle
-    /// Read and valid. The next housekeeping pass applies it.
+    /// Read and valid.
     Queued { entries: Vec<bond.UplinkEntry> }
-    WaitingForLookup { joining: Joining }
+    /// A family of the list is new to the bond, and lookup `number` is out for it. The stream goes on
+    /// over the links there are.
+    WaitingForLookup { entries: Vec<bond.UplinkEntry>, number: u64 }
 }
 
 /// Reads the list named at startup. A list without a valid address comes back empty.
@@ -41,7 +35,6 @@ pub fn reread_uplinks(path: str) -> Option<Vec<bond.UplinkEntry>> needs { std.sy
         if list.first_invalid_line is .Some(line) {
             sender_log(.Warn, "ips file has an invalid entry starting at line $line; applying valid IPs only")
         }
-        sender_log(.Info, "uplink IP changes queued for next processing cycle: ${bond.describe_weights(list.entries)}")
         return .Some(move list.entries)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => bond.ReloadRefusal.NotFound
@@ -53,49 +46,65 @@ pub fn reread_uplinks(path: str) -> Option<Vec<bond.UplinkEntry>> needs { std.sy
 
 priv fn sender_log(level: std.log.Level, text: str) needs { std.Log } { std.Log.log(level, SENDER_LOG, text) }
 
-/// Applies a queued list: drops the links it no longer names, updates weights and opens what is new.
-/// Returns the uplinks that have to wait for a lookup first.
+/// Whether the list names a family the bond has no address in, which costs a lookup.
+pub fn Uplinks.needs_lookup_for(u: Uplinks, entries: [bond.UplinkEntry]) -> bool {
+    let pinned = u.pinned_remotes()
+    entries.any({ e => !can_reach(pinned, e.ip) })
+}
+
+/// Applies a list: opens what is new and registers it, drops the links it no longer names and updates
+/// weights.
+///
+/// New links use the addresses the bond already has, even if the list replaces every link. `fresh` only
+/// fills in an address family the bond has none in, because every link has to reach the same receiver
+/// instance. If none of the listed addresses can carry a link, the current ones stay.
 pub fn Uplinks.apply_list(
     mut u: Uplinks,
     mut poller: std.sys.Poller,
-    mut lookups: Lookups,
     entries: [bond.UplinkEntry],
+    fresh: [std.sys.SocketAddr],
     now_ms: u64,
-) -> Option<Joining> needs { UplinkIo } {
-    sender_log(.Info, "applying queued connection changes: ${entries.len()} IPs")
+) needs { UplinkIo } {
+    sender_log(.Info, "applying uplink IPs: ${bond.describe_weights(entries)}")
     let pinned = u.pinned_remotes()
+    let addresses = pinned.clone()
+    for a in fresh {
+        if !can_reach(pinned, a.ip()) { addresses.push(a) }
+    }
     let wanted = u.missing_from_bond(entries)
-    u.drop_unlisted(mut poller, entries, now_ms)
+    let added = u.add(mut poller, wanted, addresses, now_ms)
+    if !u.links.any({ l => is_listed(entries, l.local_ip) }) {
+        std.Log.log(.Warn, UPLINKS_LOG, "none of the reloaded IPs can carry an uplink; keeping the current ones")
+        return
+    }
+    u.drop_unlisted(mut poller, entries)
     u.apply_weights(entries)
-    if wanted.is_empty() {
-        sender_log(.Info, "connection changes applied successfully")
-        return .None
+    for conn_id in added {
+        if u.index_of(conn_id) is .Some(i) { u.send_registration(i, now_ms) }
     }
-    let joining = Joining { entries: move wanted, pinned: move pinned }
-    if joining.entries.all({ e => can_reach(joining.pinned, e.ip) }) {
-        u.join(mut poller, joining, [], now_ms)
-        return .None
+    if added.len() < wanted.len() {
+        std.Log.log(.Warn, UPLINKS_LOG, "added ${added.len()} of ${wanted.len()} new uplinks")
     }
-    lookups.start(u.host, u.port, .Reload, now_ms)
-    .Some(move joining)
+    sender_log(.Info, "connection changes applied successfully")
 }
+
+priv fn is_listed(entries: [bond.UplinkEntry], ip: std.sys.IpAddr) -> bool { entries.any({ e => e.ip == ip }) }
 
 /// The listed uplinks the bond does not have, each once.
 priv fn Uplinks.missing_from_bond(u: Uplinks, entries: [bond.UplinkEntry]) -> Vec<bond.UplinkEntry> {
     let missing: Vec<bond.UplinkEntry> = []
     for entry in entries {
-        let known = u.links.any({ l => l.local_ip == entry.ip }) || missing.any({ m => m.ip == entry.ip })
+        let known = u.links.any({ l => l.local_ip == entry.ip }) || is_listed(missing, entry.ip)
         if !known { missing.push(bond.UplinkEntry { ip: entry.ip, weight: bond.weight_for(entries, entry.ip) }) }
     }
     missing
 }
 
-priv fn Uplinks.drop_unlisted(mut u: Uplinks, mut poller: std.sys.Poller, entries: [bond.UplinkEntry], now_ms: u64) needs { UplinkIo } {
+priv fn Uplinks.drop_unlisted(mut u: Uplinks, mut poller: std.sys.Poller, entries: [bond.UplinkEntry]) needs { UplinkIo } {
     let removed: Vec<u64> = []
     let i: u64 = 0
     while i < u.links.len() {
-        let ip = u.links[i].local_ip
-        if entries.any({ e => e.ip == ip }) {
+        if is_listed(entries, u.links[i].local_ip) {
             i += 1
             continue
         }
@@ -105,35 +114,5 @@ priv fn Uplinks.drop_unlisted(mut u: Uplinks, mut poller: std.sys.Poller, entrie
     if removed.is_empty() { return }
     std.Log.log(.Info, UPLINKS_LOG, "removed ${removed.len()} stale connections")
     u.last_selected = .None
-    u.registration.forget_connections(removed, now_ms)
-}
-
-/// Opens the new uplinks and registers them with the bond at once.
-///
-/// They use the addresses the bond already has. `fresh` only fills in an address family the bond has
-/// none in, because every link has to reach the same receiver instance.
-pub fn Uplinks.join(mut u: Uplinks, mut poller: std.sys.Poller, joining: Joining, fresh: [std.sys.SocketAddr], now_ms: u64) needs { UplinkIo } {
-    let addresses = joining.pinned.clone()
-    for a in fresh {
-        if !can_reach(joining.pinned, a.ip()) { addresses.push(a) }
-    }
-    let added = u.add(mut poller, joining.entries, addresses, now_ms)
-    if u.registration.reg2_for_added_uplinks(added) is .Some(packet) {
-        for conn_id in added {
-            let .Some(i) = u.index_of(conn_id) else { continue }
-            try { u.sockets[i].send(packet, now_ms)? } catch {
-                e => std.Log.log(
-                    .Warn
-                    UPLINKS_LOG
-                    "failed to send REG2 to added uplink ${std.text.fmt_hex_u64(conn_id, 0)}: ${e.debug_text()}"
-                )
-            }
-        }
-    }
-    if added.is_empty() {
-        std.Log.log(.Warn, UPLINKS_LOG, "failed to add any new connections (attempted ${joining.entries.len()})")
-    } else {
-        std.Log.log(.Info, UPLINKS_LOG, "added ${added.len()} new connections")
-    }
-    sender_log(.Info, "connection changes applied successfully")
+    u.registration.forget_connections(removed)
 }

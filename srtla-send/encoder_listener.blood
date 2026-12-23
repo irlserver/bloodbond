@@ -49,7 +49,8 @@ pub fn EncoderListener.receive(
     batch.fill(l.fd)?
 }
 
-/// Sends one datagram back to an encoder, waiting if the socket is full.
+/// Sends one datagram back to an encoder without waiting. An encoder that does not read must not hold up the
+/// uplinks, and SRT repeats what it needs.
 pub fn EncoderListener.send_to(
     l: EncoderListener, packet: [u8], client: std.sys.SocketAddr,
 ) needs { std.os.Libc } fails { SocketFailure } {

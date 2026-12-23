@@ -6,10 +6,10 @@
 /// that stays down then gets 5 s per attempt, enough for a modem with a round trip of seconds. There
 /// is no longer wait than that: a link that returns after minutes must not wait minutes more.
 ///
-/// A registered link that goes silent first sends its registration again on the socket it has. A
-/// carrier NAT can give a working link a new outside address, and the receiver drops everything from
-/// an address it does not know until a REG2 names it. When that hits every link at once, waiting for
-/// the timeout loses the SRT session.
+/// Long before that, a link the receiver does not answer sends its registration again on the socket it
+/// has, on every tick. A carrier NAT can give a working link a new outside address, and the receiver
+/// drops everything from an address it does not know until a REG2 names it. When that hits every link at
+/// once, waiting for the timeout loses the SRT session.
 namespace bond
 
 /// How long a link that has never registered may stay silent without counting as timed out.
@@ -18,10 +18,7 @@ pub const STARTUP_GRACE_MS: u64 = 5_000
 priv const FAST_RETRY_ATTEMPTS: u32 = 4
 priv const FAST_RETRY_DELAY_MS: u64 = 1_000
 priv const SLOW_RETRY_DELAY_MS: u64 = 5_000
-/// Between slow rebuilds the registration is sent again on the socket there is, so a link that comes
-/// back is noticed within a second and a late answer still finds its socket.
-priv const REGISTRATION_PROBE_DELAY_MS: u64 = 1_000
-/// Shortest silence before a registered link sends its registration again: a keepalive echo is due
+/// Shortest silence after which a registered link no longer counts as answered: a keepalive echo is due
 /// every second, plus half a second of jitter.
 priv const REFRESH_SILENCE_MS: u64 = 1_500
 /// How long a slow link gets for that echo: the second between keepalives and this many round trips.
@@ -42,13 +39,17 @@ pub struct Reconnection {
     /// When the link first registered. 0 is never.
     pub connection_established_ms: u64 = 0
     pub startup_grace_deadline_ms: u64 = 0
-    /// When a registration was last sent without rebuilding the socket.
-    priv last_probe_ms: u64 = 0
 }
 
 /// Whether `delay_ms` has passed since `since_ms`, give or take half a tick.
 priv fn tick_due(now_ms: u64, since_ms: u64, delay_ms: u64) -> bool {
     now_ms.saturating_sub(since_ms).saturating_add(TICK_SLACK_MS) >= delay_ms
+}
+
+/// How long a registered link may hear nothing before it counts as unanswered.
+priv fn silence_limit_ms(smooth_rtt_ms: f64) -> u64 {
+    let echo_ms = smooth_rtt_ms.to_u64().saturating_mul(REFRESH_SILENCE_RTT_MULT).saturating_add(KEEPALIVE_PERIOD_MS)
+    std.num.max(REFRESH_SILENCE_MS, echo_ms)
 }
 
 pub fn Reconnection.new_with_grace(now_ms: u64) -> Reconnection {
@@ -60,10 +61,6 @@ pub fn Reconnection.is_established(r: Reconnection) -> bool { r.connection_estab
 
 pub fn Reconnection.in_startup_grace(r: Reconnection, now_ms: u64) -> bool {
     !r.is_established() && now_ms < r.startup_grace_deadline_ms
-}
-
-pub fn Reconnection.reset_startup_grace(mut r: Reconnection, now_ms: u64) {
-    r.startup_grace_deadline_ms = now_ms.saturating_add(STARTUP_GRACE_MS)
 }
 
 pub fn Reconnection.expire_startup_grace(mut r: Reconnection) { r.startup_grace_deadline_ms = 0 }
@@ -80,57 +77,21 @@ pub fn Reconnection.mark_success(mut r: Reconnection, label: str) needs { std.Lo
     r.reconnect_failure_count = 0
 }
 
-pub fn Reconnection.on_socket_rebuilt(mut r: Reconnection, now_ms: u64) {
-    r.last_reconnect_attempt_ms = now_ms
-    r.reset_startup_grace(now_ms)
-}
-
+/// A link that never registered has no session to save, so it starts at the slow pace.
 priv fn Reconnection.retry_delay_ms(r: Reconnection) -> u64 {
-    if r.reconnect_failure_count < FAST_RETRY_ATTEMPTS { FAST_RETRY_DELAY_MS } else { SLOW_RETRY_DELAY_MS }
+    let fast = r.is_established() && r.reconnect_failure_count < FAST_RETRY_ATTEMPTS
+    if fast { FAST_RETRY_DELAY_MS } else { SLOW_RETRY_DELAY_MS }
 }
 
-/// Whether a timed-out link should have its socket rebuilt now. A link that has never registered
-/// waits out its grace and then tries on every tick.
+/// Whether a timed-out link should have its socket rebuilt now.
 pub fn Reconnection.should_attempt_reconnect(r: Reconnection, now_ms: u64) -> bool {
-    if !r.is_established() && now_ms <= r.startup_grace_deadline_ms { return false }
-    if r.last_reconnect_attempt_ms == 0 { return true }
-    let delay_ms = if r.is_established() { r.retry_delay_ms() } else { FAST_RETRY_DELAY_MS }
-    tick_due(now_ms, r.last_reconnect_attempt_ms, delay_ms)
+    !r.in_startup_grace(now_ms) && tick_due(now_ms, r.last_reconnect_attempt_ms, r.retry_delay_ms())
 }
 
-/// Whether a link that is between slow rebuilds should send its registration again now. Records it
-/// if so.
-pub fn Reconnection.begin_probe(mut r: Reconnection, now_ms: u64) -> bool {
-    if !r.is_established() || r.reconnect_failure_count < FAST_RETRY_ATTEMPTS { return false }
-    r.begin_resend(now_ms, r.last_reconnect_attempt_ms)
-}
-
-/// Whether a registered link that last heard from the receiver at `heard_ms` should send its
-/// registration again now. Records it if so. The caller checks that the link is registered and not
-/// timed out.
-pub fn Reconnection.begin_refresh(mut r: Reconnection, now_ms: u64, heard_ms: u64, smooth_rtt_ms: f64) -> bool {
-    let echo_ms = smooth_rtt_ms.to_u64().saturating_mul(REFRESH_SILENCE_RTT_MULT).saturating_add(KEEPALIVE_PERIOD_MS)
-    if now_ms.saturating_sub(heard_ms) < std.num.max(REFRESH_SILENCE_MS, echo_ms) { return false }
-    r.begin_resend(now_ms, 0)
-}
-
-/// Takes this tick for a registration without a rebuild, unless the last one, or `since_ms`, is less
-/// than a second ago.
-priv fn Reconnection.begin_resend(mut r: Reconnection, now_ms: u64, since_ms: u64) -> bool {
-    if !tick_due(now_ms, std.num.max(r.last_probe_ms, since_ms), REGISTRATION_PROBE_DELAY_MS) { return false }
-    r.last_probe_ms = now_ms
-    true
-}
-
-/// Records a rebuild. Attempts before the first registration are not counted, so they stay fast.
+/// Records a rebuild. It does not restart the startup grace, because a link in its grace does not count
+/// as failed, and a bond whose links never answer would then never be seen as dead.
 pub fn Reconnection.record_attempt(mut r: Reconnection, label: str, now_ms: u64) needs { std.Log } {
     r.last_reconnect_attempt_ms = now_ms
-    if !r.is_established() {
-        if std.Log.enabled(.Debug, RECONNECT_LOG) {
-            std.Log.log(.Debug, RECONNECT_LOG, "$label: Initial registration retry scheduled (next attempt in ~1s)")
-        }
-        return
-    }
     r.reconnect_failure_count = r.reconnect_failure_count.saturating_add(1)
     std.Log.log(
         .Info,

@@ -20,13 +20,14 @@ test "the file replaces defaults" {
         stall_min_in_flight = 64
         stall_ack_stale_ms = 1500
         conn_timeout_ms = 8000
+        no_rehome = true
         listen_addr = '127.0.0.1'
     ")?
     assert s.settings == bond.Settings {
         mode: .Classic, quality_enabled: false, stall_deselect: false
         stall_min_in_flight: 64, stall_ack_stale_ms: 1500, conn_timeout_ms: 8000
     }
-    assert s.listen_addr == .V4(std.sys.Ipv4Addr.LOCALHOST)
+    assert s.listen_addr == .V4(std.sys.Ipv4Addr.LOCALHOST) && !s.rehome
 }
 
 test "the command line beats the file even when it states a default" {

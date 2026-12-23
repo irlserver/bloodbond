@@ -1,0 +1,83 @@
+/// What a link delivers and what is still on its path, from the link's own feedback only.
+///
+/// The count in flight cannot answer the second question. When the resend of a packet stuck in a slow
+/// link's queue arrives over another link, the cumulative SRT ACK clears it everywhere. The slow link
+/// then looks empty and gets more.
+namespace bond
+
+/// Shortest span one rate sample covers.
+priv const DELIVERY_SAMPLE_MS: u64 = 500
+/// Most packets remembered as on the path. It bounds the memory of a link that is alone and dead, so
+/// an in-flight cap has to stay below it.
+pub const ON_PATH_MAX: u64 = 8_192
+
+@derive(Copy)
+priv struct OnPath { seq: u32, sent_ms: u64 }
+
+pub struct Delivery {
+    priv sample_start_ms: Option<u64> = .None
+    priv sample_packets: u64 = 0
+    /// Packets per second in the last two samples.
+    priv recent_pps: [f64; 2] = [0.0; 2]
+    /// What has not left the path yet, oldest first.
+    priv on_path: std.VecDeque<OnPath>
+}
+
+pub fn Delivery.new() -> Delivery { Delivery { on_path: std.VecDeque.new() } }
+
+@inline
+pub fn Delivery.on_send(mut d: Delivery, seq: u32, now_ms: u64) {
+    if d.on_path.len() == ON_PATH_MAX { let _ = d.on_path.pop_front() }
+    d.on_path.push_back(OnPath { seq, sent_ms: now_ms })
+}
+
+/// Takes in the link's own SRTLA ACK for `seqs`.
+///
+/// A path delivers in order, so everything sent before the newest of them has arrived too or is lost. A
+/// rate sample always ends on an ACK, so it does not matter how many packets the receiver puts in one.
+pub fn Delivery.on_ack(mut d: Delivery, seqs: [u32], now_ms: u64) {
+    let i = seqs.len
+    while i > 0 {
+        i -= 1
+        let .Some(newest) = d.position(seqs[i]) else { continue }
+        for _ in 0..=newest { let _ = d.on_path.pop_front() }
+        break
+    }
+
+    // The first ACK only starts the clock: what it reports arrived earlier.
+    let .Some(start_ms) = d.sample_start_ms else {
+        d.sample_start_ms = .Some(now_ms)
+        return
+    }
+    d.sample_packets += seqs.len
+    let elapsed_ms = now_ms.saturating_sub(start_ms)
+    if elapsed_ms < DELIVERY_SAMPLE_MS { return }
+    d.recent_pps = [d.recent_pps[1], d.sample_packets.to_f64() * 1000.0 / elapsed_ms.to_f64()]
+    d.sample_start_ms = .Some(now_ms)
+    d.sample_packets = 0
+}
+
+priv fn Delivery.position(d: Delivery, seq: u32) -> Option<u64> {
+    for i in 0..d.on_path.len() {
+        if d.on_path.get(i) is .Some(p) && p.seq == seq { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes in the echo of a keepalive sent at `sent_ms`: nothing sent before it is still on the path. This
+/// clears lost packets when no ACK follows them.
+pub fn Delivery.on_keepalive_echo(mut d: Delivery, sent_ms: u64) {
+    loop {
+        let old = if d.on_path.front() is .Some(p) { p.sent_ms < sent_ms } else { false }
+        if !old { return }
+        let _ = d.on_path.pop_front()
+    }
+}
+
+/// Packets per second the receiver reports as arrived on this link: the higher of the last two samples,
+/// so that one short gap does not halve the in-flight cap.
+@inline
+pub fn Delivery.pps(d: Delivery) -> f64 { d.recent_pps[0].max(d.recent_pps[1]) }
+
+@inline
+pub fn Delivery.packets_on_path(d: Delivery) -> i32 { d.on_path.len().to_i32() }

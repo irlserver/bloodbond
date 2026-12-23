@@ -95,3 +95,15 @@ test "a link rejoins on its recent floor when that is lower" {
     r.update_estimate(4_000, 1_100)
     assert r.smooth_rtt_ms() > 1_000.0 && r.rejoin_rtt_ms() == 40.0
 }
+
+/// The filter undershoots on a sharp drop, and 0 reads as never measured.
+test "a sharp drop never reads as unmeasured" {
+    for (high, low) in [(300u64, 50u64), (1_000, 50), (3_000, 60)] {
+        let r = Rtt.new()
+        for i in 0..20u64 { r.update_estimate(high, 1_000_000 + i * 3_000) }
+        for i in 20..50u64 {
+            r.update_estimate(low, 1_000_000 + i * 3_000)
+            assert r.smooth_rtt_ms() >= low.to_f64()
+        }
+    }
+}
