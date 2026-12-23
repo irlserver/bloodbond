@@ -74,16 +74,12 @@ jobs:
           (cd bloodbond && blood pkg fetch && blood build oracle --release -o "${RUNNER_TEMP}/oracle-blood")
           cargo build --release --manifest-path bloodbond/oracle/rust/Cargo.toml --target-dir "${RUNNER_TEMP}/oracle-rust"
 
-      # Seed 23 is left out: a tie there is decided by the last bit of exp(). See oracle/README.md.
       - name: Compare
         run: |
-          for seeds in "1 23" "24 40"; do
-            read -r from to <<<"${seeds}"
-            "${RUNNER_TEMP}/oracle-blood" "${from}" "${to}" 60 >blood.txt
-            "${RUNNER_TEMP}/oracle-rust/release/oracle" "${from}" "${to}" 60 >rust.txt
-            wc -l blood.txt rust.txt
-            bloodbond/oracle/compare.py rust.txt blood.txt
-          done
+          "${RUNNER_TEMP}/oracle-blood" 1 40 60 >blood.txt
+          "${RUNNER_TEMP}/oracle-rust/release/oracle" 1 40 60 >rust.txt
+          wc -l blood.txt rust.txt
+          bloodbond/oracle/compare.py rust.txt blood.txt
 
   # The Rust version's own end-to-end suite, run against this binary: a real srtla_rec and several
   # links with loss, delay and outages, each in its own network namespace.
