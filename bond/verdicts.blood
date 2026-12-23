@@ -1,7 +1,7 @@
 /// Stamps the once-a-second verdicts onto the links, where selection reads them.
 namespace bond
 
-/// A link neither classifier knows is treated as healthy and uncapped.
+/// A link neither classifier knows is treated as healthy.
 pub fn apply_verdicts(mut links: [Link], weak: ClassificationResult, caps: Map<u64, LinkCcSnapshot>) {
     for i in 0..links.len() {
         let id = links[i].conn_id

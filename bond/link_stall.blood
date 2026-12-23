@@ -29,7 +29,7 @@ priv fn Link.round_trips_ms(l: Link, count: u64) -> u64 {
 /// `min_in_flight`, or enough sends without proof. An idle link has neither.
 @inline
 pub fn Link.has_stall_load(l: Link, min_in_flight: i32, now_ms: u64) -> bool {
-    l.in_flight_packets >= min_in_flight || l.unproven_sends_due(now_ms)
+    l.load_packets() >= min_in_flight || l.unproven_sends_due(now_ms)
 }
 
 /// Whether enough payload has gone out without proof of delivery, and the oldest of it has had time to
@@ -63,7 +63,7 @@ pub fn Link.stall_arm(l: Link, now_ms: u64, min_in_flight: i32, ceiling_ms: u64)
     if !l.connected || l.last_ack_or_rtt_sample_ms == 0 { return .None }
     let proof_age_ms = now_ms.saturating_sub(l.last_ack_or_rtt_sample_ms)
     let stale_ms = l.effective_stall_stale_ms(ceiling_ms)
-    if l.in_flight_packets >= min_in_flight && proof_age_ms >= stale_ms { return .Some(.Backlog) }
+    if l.load_packets() >= min_in_flight && proof_age_ms >= stale_ms { return .Some(.Backlog) }
     if !l.unproven_sends_due(now_ms) { return .None }
     let unproven_ms = std.num.max(stale_ms, STALL_UNPROVEN_STALE_FLOOR_MS)
     if proof_age_ms >= unproven_ms { .Some(.UnprovenSends) } else { .None }
@@ -82,16 +82,17 @@ priv fn Link.silence_pull_escalates(l: Link, now_ms: u64, stale_ms: u64) -> bool
 ///
 /// It engages at once and releases only after a run of fresh proof. A single echo, or a backlog
 /// drained by ACKs that came over healthy links, does not show that the path can deliver again.
+///
+/// While the link is latched only that proof counts. The signals that engage the latch use a window as
+/// short as one keepalive period, so a leftover backlog would start the run over on every echo.
 pub fn Link.update_stall_latch(mut l: Link, now_ms: u64, min_in_flight: i32, ceiling_ms: u64) needs { std.Log } {
     let stale_ms = l.effective_stall_stale_ms(ceiling_ms)
-    let cause = l.stall_arm(now_ms, min_in_flight, ceiling_ms)
-    if cause is .None && l.silence_pull_escalates(now_ms, stale_ms) { cause = .Some(.SilencePull) }
-    if cause is .Some(why) {
-        if !l.stall_latched() { l.engage_stall_latch(why, now_ms, stale_ms) }
-        l.stall_recovery_since_ms = 0
+    if !l.stall_latched() {
+        let cause = l.stall_arm(now_ms, min_in_flight, ceiling_ms)
+        if cause is .None && l.silence_pull_escalates(now_ms, stale_ms) { cause = .Some(.SilencePull) }
+        if cause is .Some(why) { l.engage_stall_latch(why, now_ms, stale_ms) }
         return
     }
-    if !l.stall_latched() { return }
 
     if !l.has_rejoin_proof(now_ms, stale_ms) {
         l.stall_recovery_since_ms = 0
@@ -129,11 +130,12 @@ priv fn Link.engage_stall_latch(mut l: Link, cause: StallCause, now_ms: u64, sta
         std.Log.log(
             .Debug,
             STALL_LOG,
-            "${l.label}: stall latch engaged (${cause.name()}: ${l.in_flight_packets} in flight, ${l.unproven_sends} unproven sends, proof $proof_age_ms ms old), rejoin dwell now ${l.stall_rejoin_backoff}x",
+            "${l.label}: stall latch engaged (${cause.name()}: ${l.load_packets()} in flight, ${l.unproven_sends} unproven sends, proof $proof_age_ms ms old), rejoin dwell now ${l.stall_rejoin_backoff}x",
         )
     }
     l.stall_latched_since_ms = now_ms
     l.stall_gate_events += 1
+    l.stall_recovery_since_ms = 0
 }
 
 /// Whether the link has proof of delivery that is both recent and fast enough to be worth anything.
@@ -168,13 +170,13 @@ pub fn Link.update_silence_pull(mut l: Link, now_ms: u64, min_in_flight: i32, ce
         if l.silence_pulled { return }
         l.silence_pulled = true
         l.silence_pulls += 1
-        l.silence_pull_on_backlog = l.in_flight_packets >= min_in_flight
+        l.silence_pull_on_backlog = l.load_packets() >= min_in_flight
         if std.Log.enabled(.Debug, STALL_LOG) {
             let cause: StallCause = if l.silence_pull_on_backlog { .Backlog } else { .UnprovenSends }
             std.Log.log(
                 .Debug,
                 STALL_LOG,
-                "${l.label}: silence pull engaged (${cause.name()}: ${l.in_flight_packets} in flight, ${l.unproven_sends} unproven sends)",
+                "${l.label}: silence pull engaged (${cause.name()}: ${l.load_packets()} in flight, ${l.unproven_sends} unproven sends)",
             )
         }
         return
@@ -187,8 +189,8 @@ pub fn Link.update_silence_pull(mut l: Link, now_ms: u64, min_in_flight: i32, ce
     if spoke || !l.connected { l.silence_pulled = false }
 }
 
-/// Copies the settings a link keeps and updates its pull and latch. Returns whether the link is a
-/// healthy carrier, which is always false while the stall guard is off.
+/// Copies the settings a link keeps and updates its pull and latch. Returns whether the link can carry
+/// and is not latched, though it may be pulled. Always false while the stall guard is off.
 pub fn Link.refresh_stall_state(mut l: Link, now_ms: u64, settings: Settings) -> bool needs { std.Log } {
     l.conn_timeout_ms = settings.conn_timeout_ms
     l.delay_budget_ms = settings.negotiated_latency_ms
@@ -201,13 +203,14 @@ pub fn Link.refresh_stall_state(mut l: Link, now_ms: u64, settings: Settings) ->
     // The latch reads the pull, so the pull goes first.
     l.update_silence_pull(now_ms, settings.stall_min_in_flight, settings.stall_ack_stale_ms)
     l.update_stall_latch(now_ms, settings.stall_min_in_flight, settings.stall_ack_stale_ms)
-    !l.is_timed_out(now_ms) && l.is_schedulable() && !l.stall_latched() && !l.silence_pulled
+    !l.is_timed_out(now_ms) && l.is_schedulable() && !l.stall_latched()
 }
 
-/// Holds a stalled link out, but only while another link can carry.
+/// Holds a stalled link out, but only while another link can carry: a pulled one while some link is
+/// healthy, a latched one while some link is at least not latched.
 @inline
-pub fn Link.apply_stall_gate_decision(mut l: Link, any_healthy: bool) {
-    l.stall_gated = any_healthy && (l.stall_latched() || l.silence_pulled)
+pub fn Link.apply_stall_gate_decision(mut l: Link, any_healthy: bool, any_unlatched: bool) {
+    l.stall_gated = any_healthy && l.silence_pulled || any_unlatched && l.stall_latched()
 }
 
 @inline

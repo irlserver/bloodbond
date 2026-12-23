@@ -18,7 +18,25 @@ pub fn select_pre_registration_link(links: [Link], last_selected: Option<u64>, n
 /// a hole in the receiver's buffer, and late on a poor link it is worth nothing. The override needs
 /// fresh quality scores, so it is off whenever they are not being computed, and it stays out of the
 /// way while all links are equally good.
-pub fn choose_link(mut links: [Link], last_selected: Option<u64>, now_ms: u64, settings: Settings, must_land: bool) -> Option<u64> needs { std.Log } {
+///
+/// `lost_on` is the `conn_id` of the link that carried a retransmission the last time. In enhanced mode
+/// the packet takes another link if there is one, see `select_resend_idx`.
+pub fn choose_link(
+    mut links: [Link],
+    last_selected: Option<u64>,
+    now_ms: u64,
+    settings: Settings,
+    must_land: bool,
+    lost_on: Option<u64>,
+) -> Option<u64> needs { std.Log } {
+    let best = choose_best_link(mut links, last_selected, now_ms, settings, must_land)
+    if settings.mode.is_classic() { return best }
+    let .Some(i) = best else { return .None }
+    if lost_on != .Some(links[i].conn_id) { return best }
+    .Some(select_resend_idx(links, i, now_ms) ?? i)
+}
+
+priv fn choose_best_link(mut links: [Link], last_selected: Option<u64>, now_ms: u64, settings: Settings, must_land: bool) -> Option<u64> needs { std.Log } {
     let chosen = select_connection_idx(mut links, last_selected, now_ms, settings)
     if !must_land { return chosen }
     let .Some(best) = select_best_path_override_idx(links, now_ms, settings.scores_quality()) else { return chosen }

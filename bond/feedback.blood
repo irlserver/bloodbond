@@ -59,7 +59,7 @@ pub fn apply_link_feedback(mut links: [Link], idx: u64, tracker: SequenceTracker
 
     // An SRTLA ACK lists only what arrived on the link it comes back on, so it proves delivery there
     // whatever the packet logs still hold.
-    links[idx].note_srtla_ack_arrival(incoming.srtla_ack_numbers.len(), now_ms)
+    links[idx].note_srtla_ack_arrival(incoming.srtla_ack_numbers, now_ms)
     for field in incoming.srtla_ack_numbers {
         let seq = field.cast_signed()
         // The arrival link goes first, because a probed sequence is in two logs at once. If it does

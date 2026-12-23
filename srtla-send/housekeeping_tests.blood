@@ -53,22 +53,168 @@ test "a timed-out link gets a new socket, registers on it and asks whether the r
     }
 }
 
-test "a silent link registers again on the socket it has, unless a REG1 is unanswered" {
+const NGP: [u8; 2] = b"\x92\x11"
+
+/// What one link sent to register, a second apart, to a receiver that never answers.
+struct Ticked {
+    /// The tick, the socket and whether it was a REG1, of every registration.
+    sent: Vec<(u64, u64, bool)> = []
+    /// The first tick that reported the bond as failed.
+    failed_at: Option<u64> = .None
+}
+
+/// The ticks whose registration left from a new socket.
+fn Ticked.rebuilt_at(t: Ticked) -> Vec<u64> {
+    [t.sent[i].0 for i in 1..t.sent.len() if t.sent[i].1 != t.sent[i - 1].1]
+}
+
+/// Ticks once a second from `T0`. The receiver has answered before, and nothing is due from it unless the
+/// caller asked for something.
+fn BondBench.tick_seconds(mut b: BondBench, ticks: u64, settings: bond.Settings) -> Ticked
+    needs { BenchIo } fails { SocketFailure }
+{
+    let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(false), .None)
+    let seen = Ticked {}
+    let _ = NetLogLines.take_net_lines()
+    for tick in 0..ticks {
+        b.uplinks.housekeeping(mut b.poller, mut b.lookups, mut gate, mut outage, settings, T0 + tick * 1_000)
+        for packet in b.arrived()? {
+            if !wire.is_reg1(packet) && !wire.is_reg2(packet) { continue }
+            seen.sent.push((tick, b.uplinks.sockets[0].generation, wire.is_reg1(packet)))
+        }
+        if seen.failed_at is .None && logged(NetLogLines.take_net_lines(), "housekeeping failed") {
+            seen.failed_at = .Some(tick)
+        }
+    }
+    seen
+}
+
+/// Lets the receiver answer once, long enough ago that nothing is due from it any more.
+fn BondBench.answered_before(mut b: BondBench) needs { std.Log } {
+    let id = b.uplinks.links[0].conn_id
+    let _ = b.uplinks.registration.process_registration_packet(id, NGP, T0 - 100_000)
+    b.uplinks.registration.check_timeouts([id], T0 - 1_000)
+}
+
+/// Takes the only link down after it was registered.
+fn BondBench.lose_link(mut b: BondBench) {
+    b.uplinks.links[0].reconnection.connection_established_ms = T0 - 50_000
+    b.uplinks.recover(0)
+}
+
+test "a dead link registers every second between its rebuilds" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        b.answered_before()
+        b.lose_link()
+        b.uplinks.rebuild_socket(mut b.poller, 0, T0)?
+        let seen = b.tick_seconds(14, bond.Settings {})?
+        assert [s.0 for s in seen.sent] == [t for t in 0..14u64]
+        assert seen.rebuilt_at() == [1, 2, 3, 8, 13]
+    }
+}
+
+/// A new socket is not a sign of life. If it restarted the startup grace, a bond that never comes up would
+/// never count as failed.
+test "a bond that never registers fails despite its rebuilds" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        b.answered_before()
+        let seen = b.tick_seconds(18, bond.Settings {})?
+        assert [s.0 for s in seen.sent] == [t for t in 0..18u64]
+        assert seen.rebuilt_at() == [5, 10, 15]
+        // 5 s of grace, then over 10 s.
+        assert seen.failed_at == .Some(16)
+    }
+}
+
+test "no socket is rebuilt while a REG1 is unanswered" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        b.answered_before()
+        b.lose_link()
+        let _ = b.uplinks.registration.process_registration_packet(b.uplinks.links[0].conn_id, NGP, T0)
+        let seen = b.tick_seconds(6, bond.Settings {})?
+        assert [(s.0, s.2) for s in seen.sent] == [(0u64, true), (4, false), (5, false)]
+        assert seen.rebuilt_at() == [4, 5]
+    }
+}
+
+/// A receiver that lost the group answers the REG2 of a silent link with REG_NGP. SRT gives up after 5 s,
+/// so the bond must act on it before then.
+test "a silent bond accepts a REG_NGP before its links time out" {
+    provide { BenchIo } {
+        for (heard_ms_ago, silent) in [(1_000u64, false), (2_000, true)] {
+            let b = BondBench.open(2)?
+            defer b.close()
+            let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(false), .None)
+            b.keep_alive(T0 - heard_ms_ago)
+            b.uplinks.registration.set_active_connections(2)
+            b.tick(mut gate, mut outage, T0)
+            assert !b.uplinks.links[0].is_timed_out(T0)
+            let _ = b.uplinks.registration.process_registration_packet(b.uplinks.links[0].conn_id, NGP, T0)
+            assert (b.uplinks.registration.pending_reg2_conn() is .Some) == silent
+        }
+    }
+}
+
+/// Selection does not run on an idle bond, so the tick has to apply the setting.
+test "an idle link keeps its socket for the configured timeout and registers in place meanwhile" {
+    provide { BenchIo } {
+        for (conn_timeout_ms, rebuilds) in [(12_000u64, 0u64), (5_000, 1)] {
+            let b = BondBench.open(1)?
+            defer b.close()
+            b.answered_before()
+            b.keep_alive(T0 - 4_500)
+            let seen = b.tick_seconds(2, bond.Settings { conn_timeout_ms })?
+            assert seen.sent.len() == 2 && seen.rebuilt_at().len() == rebuilds
+        }
+    }
+}
+
+test "a silent link registers before it sends its keepalive" {
     provide { BenchIo } {
         let b = BondBench.open(1)?
         defer b.close()
         let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(false), .None)
         b.keep_alive(T0)
-        let generation = b.uplinks.sockets[0].generation
         b.tick(mut gate, mut outage, T0 + 1_000)
         assert !b.arrived()? .any({ p => wire.is_reg2(p) })
         b.tick(mut gate, mut outage, T0 + 2_000)
         let packets = b.arrived()?
         assert packets.len() == 2 && wire.is_reg2(packets[0]) && !wire.is_reg2(packets[1])
-        let _ = b.uplinks.registration.build_reg1_for(b.uplinks.links[0].conn_id, T0 + 2_500)
-        b.tick(mut gate, mut outage, T0 + 3_000)
-        assert !b.arrived()? .any({ p => wire.is_reg2(p) })
-        assert b.uplinks.sockets[0].generation == generation
+    }
+}
+
+/// Nothing will answer a REG1 that the socket did not take.
+test "a refused REG1 does not hold up the other links" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let (first, second) = (b.uplinks.links[0].conn_id, b.uplinks.links[1].conn_id)
+        // An IPv4 socket cannot send to an IPv6 address.
+        b.uplinks.sockets[0].remote = std.sys.SocketAddr.localhost_v6(9)
+        let _ = b.uplinks.registration.process_registration_packet(first, NGP, T0)
+        assert b.uplinks.registration.pending_reg2_conn() == .Some(first)
+        b.uplinks.send_registration(0, T0)
+        let _ = b.uplinks.registration.process_registration_packet(second, NGP, T0)
+        assert b.uplinks.registration.pending_reg2_conn() == .Some(second)
+    }
+}
+
+test "a new group resets every registered link and registers them all" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        b.keep_alive(T0)
+        b.uplinks.register_all(false, T0)
+        assert b.uplinks.links.all({ l => l.connected }) && b.arrived()?.len() == 2
+        b.uplinks.register_all(true, T0)
+        assert !b.uplinks.links.any({ l => l.connected })
+        assert b.arrived()? == [wire.reg2([7u8; 256]), wire.reg2([7u8; 256])]
     }
 }
 

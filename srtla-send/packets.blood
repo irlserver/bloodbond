@@ -34,8 +34,10 @@ pub fn Encoder.packet_in(
         if chosen is .Some(to) { u.forward(to, packet, seq, now_ms) }
         return
     }
-    let must_land = seq is .Some && (keyframe.is_critical_now(now_ms) || wire.is_retransmit(packet))
-    let .Some(to) = bond.choose_link(mut u.links, u.last_selected, now_ms, settings, must_land) else {
+    let resent = seq is .Some && wire.is_retransmit(packet)
+    let must_land = resent || seq is .Some && keyframe.is_critical_now(now_ms)
+    let lost_on: Option<u64> = if resent && seq is .Some(s) { u.tracker.get(s, now_ms) } else { .None }
+    let .Some(to) = bond.choose_link(mut u.links, u.last_selected, now_ms, settings, must_land, lost_on) else {
         if e.no_link.on_dropped(now_ms) is .Some(event) { event.log(src) }
         return
     }
@@ -87,12 +89,11 @@ pub fn Encoder.packet_back(
 ) needs { UplinkIo } {
     if packet.is_empty() { return }
     let client = e.pin.addr()
+    // Only now matters for a REG_NGP. A link can go silent or be heard again, and a reload can remove it,
+    // since the last tick counted.
+    if wire.packet_type(packet) == .Some(wire.SRTLA_REG_NGP) { u.count_answered(now_ms) }
     let incoming = bond.receive(mut u.links[i], mut u.registration, mut e.dedup, packet, client is .Some, now_ms)
-    if incoming.reg1_send is .Some(reg1) {
-        try { u.sockets[i].send(reg1, now_ms)? } catch {
-            f => std.Log.log(.Warn, PACKET_LOG, "${u.links[i].label}: failed to send immediate REG1: ${f.text()}")
-        }
-    }
+    if incoming.registration_due { u.register_all(incoming.new_group, now_ms) }
     // Every link is judged against the receiver's buffer, so its depth goes into the settings.
     if incoming.negotiated_latency_ms is .Some(ms) && settings.negotiated_latency_ms != ms.to_u32() {
         settings.negotiated_latency_ms = ms.to_u32()

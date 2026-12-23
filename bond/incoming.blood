@@ -10,8 +10,10 @@ pub struct Incoming {
     pub srtla_ack_numbers: Vec<u32> = []
     /// Whether the encoder should get the datagram as it stands.
     pub forward_to_client: bool = false
-    /// A REG1 to answer with at once, on the same link.
-    pub reg1_send: Option<Vec<u8>> = .None
+    /// The handshake moved on: every link should now send what `Registration.packet_for` returns.
+    pub registration_due: bool = false
+    /// The receiver created a new group and has forgotten every link that was registered.
+    pub new_group: bool = false
     /// The receive buffer, in milliseconds, that the far SRT end just declared. It belongs to the
     /// session, not to the link that happened to carry it.
     pub negotiated_latency_ms: Option<u16> = .None

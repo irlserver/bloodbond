@@ -20,10 +20,14 @@ pub fn receive(
 
     if reg.process_registration_packet(link.conn_id, data, now_ms) is .Some(event) {
         match event {
-            .RegNgp => incoming.reg1_send = reg.reg1_if_ngp_immediate(link.conn_id, now_ms)
+            .Advanced => incoming.registration_due = true
+            .NewGroup => {
+                incoming.registration_due = true
+                incoming.new_group = true
+            }
             .Reg3 => link.on_registered(now_ms)
             .RegErr => link.on_registration_error()
-            .Reg2 => {}
+            .Ignored => {}
         }
         return incoming
     }

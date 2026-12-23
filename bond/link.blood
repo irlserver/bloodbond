@@ -67,6 +67,7 @@ pub struct TickSignals {
     pub weak: bool = false
     /// Whether the link is weak because it is late, rather than because it carries a small share.
     pub weak_for_delay: bool = false
+    /// This and the target rate are only reported.
     pub cc_backing_off: bool = false
     pub cc_target_bps: u64 = 0
     pub loss_degraded: bool = false
@@ -130,6 +131,7 @@ pub struct Link {
 
     pub data_packets_queued_total: u64 = 0
     pub srtla_ack_entries_total: u64 = 0
+    pub delivery: Delivery
     pub last_srtla_ack_ms: u64 = 0
     /// Unique within the process, and new whenever the link or its socket is.
     pub srtla_ack_epoch: u64
@@ -166,6 +168,7 @@ pub fn Link.new(conn_id: u64, move label: str, local_ip: std.sys.IpAddr, now_ms:
         packet_log: Map.with_capacity(wire.PACKET_LOG_SIZE)
         probe_log: Map.new()
         pending_naks: Map.new()
+        delivery: Delivery.new()
         srtla_ack_epoch: epoch
         rtt: Rtt.new()
         congestion: Congestion {}
@@ -185,7 +188,8 @@ pub fn Link.apply_tick_signals(mut l: Link, signals: TickSignals) {
     l.loss_degraded = signals.loss_degraded
 }
 
-/// The smoothed round trip in milliseconds, or 0 before the first sample.
+/// The smoothed round trip in milliseconds, never below the lowest recent sample, or 0 before the
+/// first one.
 @inline
 pub fn Link.get_smooth_rtt_ms(l: Link) -> f64 { l.rtt.smooth_rtt_ms() }
 

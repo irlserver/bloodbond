@@ -50,7 +50,31 @@ test "a dead bond asks only once the whole window has passed" {
     }
 }
 
-test "a move takes every link along, clears the bond and probes again" {
+/// Whether link `i` waits for a REG3.
+fn BondBench.takes_reg3(mut b: BondBench, i: u64) -> bool needs { std.Log } {
+    b.uplinks.registration.process_registration_packet(b.uplinks.links[i].conn_id, b"\x92\x02", T0) == .Some(.Reg3)
+}
+
+/// Its old socket still reaches the old receiver, whose answer would pull the bond back.
+test "a link without a new socket neither asks nor hears the old receiver" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let old_socket = b.uplinks.sockets[0].fd.borrow().raw_fd()
+        // TEST-NET-1, which no interface here has, so its new socket cannot be opened.
+        b.uplinks.links[0].local_ip = std.sys.IpAddr.parse("192.0.2.1")?
+        let gate = RehomeGate.new(true)
+        assert b.uplinks.rehome(mut b.poller, mut gate, [elsewhere(9)], T0)
+        assert b.uplinks.pinned_remotes() == [elsewhere(9)]
+        assert b.uplinks.sockets[0].fd.borrow().raw_fd() == old_socket
+        assert !b.takes_reg3(0) && b.takes_reg3(1)
+        b.receiver.send_to([1], std.sys.SocketAddr.localhost(std.os.port_of(b.uplinks.sockets[0].fd)?))?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut b.poller, mut events, .Some(50_000_000))? == 0
+    }
+}
+
+test "a move takes every link along, clears the bond and registers every link again" {
     provide { BenchIo } {
         let b = BondBench.open(2)?
         defer b.close()
@@ -66,12 +90,13 @@ test "a move takes every link along, clears the bond and probes again" {
         assert b.uplinks.pinned_remotes() == [elsewhere(9)] && b.uplinks.links.len() == 2
         assert gate.moves == 1 && !gate.is_asking()
         assert outage == .Some(T0 + 11_000)
-        assert b.uplinks.registration.is_probing() && b.uplinks.registration.has_connected
+        assert b.uplinks.registration.has_connected
         assert b.uplinks.tracker.get(1_000, T0 + 11_000) == .None
         // The receiver only reads the first half of the id, so that half survives.
         let id = b.uplinks.registration.srtla_id
         assert id[..128].all({ x => x == 9 }) && !id[128..].all({ x => x == 9 })
         for l in b.uplinks.links { assert !l.connected && l.in_flight_packets == 0 }
+        for i in 0..2u64 { assert b.takes_reg3(i) }
         assert logged(NetLogLines.take_net_lines(), "re-homing the whole bond: 127.0.0.1 no longer resolves to")
         assert !gate.claim(11_000, T0 + 23_000)
     }

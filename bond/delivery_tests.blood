@@ -1,0 +1,66 @@
+namespace bond
+
+fn sequences(from: u32, count: u64) -> Vec<u32> { [from + i.to_u32() for i in 0..count] }
+
+/// The rate after `acks` ACKs of `ack_every` packets each, `gap_ms` apart.
+fn rate_after(ack_every: u64, gap_ms: u64, acks: u64) -> f64 {
+    let d = Delivery.new()
+    for i in 0..=acks { d.on_ack(sequences(0, ack_every), 1_000 + i * gap_ms) }
+    d.pps()
+}
+
+test "the rate does not depend on the packets per ACK" {
+    for (ack_every, gap_ms) in [(1u64, 10u64), (10, 100), (40, 400)] {
+        assert (rate_after(ack_every, gap_ms, 200) - 100.0).abs() < 1.0
+    }
+}
+
+test "ACKs that arrive together all count" {
+    let d = Delivery.new()
+    for burst in 0..10 {
+        for _ in 0..50 { d.on_ack(sequences(0, 10), 1_000 + burst * 500) }
+    }
+    assert d.pps() == 1_000.0
+}
+
+test "a link slower than one ACK per sample is measured exactly" {
+    // 80 kbit/s: ten packets take 1.3 s.
+    assert (rate_after(10, 1_300, 5) - 7.7).abs() < 0.1
+}
+
+test "two slow samples bring the rate down" {
+    let d = Delivery.new()
+    for i in 0..=20 { d.on_ack(sequences(0, 50), 1_000 + i * 100) }
+    assert d.pps() > 400.0
+    d.on_ack(sequences(0, 5), 3_600)
+    // One gap is not a slower link.
+    assert d.pps() > 400.0
+    d.on_ack(sequences(0, 5), 4_200)
+    assert d.pps() < 20.0
+}
+
+test "an ACK clears what was sent before it" {
+    let d = Delivery.new()
+    for seq in sequences(0, 10) { d.on_send(seq, 1_000) }
+    // 2 was lost.
+    d.on_ack([0, 1, 3, 4], 1_100)
+    assert d.packets_on_path() == 5
+    // Not one of this link's packets.
+    d.on_ack([100], 1_200)
+    assert d.packets_on_path() == 5
+}
+
+test "a keepalive echo clears lost packets" {
+    let d = Delivery.new()
+    d.on_send(1, 1_000)
+    d.on_send(2, 1_010)
+    d.on_send(3, 1_020)
+    d.on_keepalive_echo(1_010)
+    assert d.packets_on_path() == 2
+}
+
+test "a dead link that is alone does not remember packets without end" {
+    let d = Delivery.new()
+    for seq in sequences(0, ON_PATH_MAX + 10) { d.on_send(seq, 1_000) }
+    assert d.packets_on_path() == ON_PATH_MAX.to_i32()
+}

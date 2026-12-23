@@ -22,7 +22,7 @@ fn log_an_eventful_life() needs { std.Log } {
     l.perform_window_recovery(115_500)
     let packet = b"\x00\x00\x00\x00\x00\x00\x00\x00"
     for seq in 20..60i32 { let _ = l.queue_data_packet(packet, .Some(seq.to_u32()), 115_500) }
-    l.recycle_batch(l.take_batch(115_500))
+    flush_all(mut l, 115_500)
     let _ = l.handle_srtla_ack_specific(20, true, 115_600)
     l.last_received = .Some(115_600)
     let settings = Settings {}
@@ -72,7 +72,6 @@ test "the log says what happens to a link" {
         "debug $base::congestion::enhanced: wwan0: RTT velocity 2.35 ms/sample > threshold, halving recovery rate"
         "debug $base::congestion::enhanced: wwan0: Time-based window recovery 11950 → 12010 (last NAK: 10.5s, fast_mode=true, vel=2.35ms/sample)"
         "debug $base::congestion::enhanced: wwan0: Disabling FAST RECOVERY MODE after time-based recovery (window=12010)"
-        "debug $base::batch_send: Batch drain: 40 packets ready to send"
         "debug $base::congestion::classic: wwan0: SRTLA ACK specific increased window 12010 → 12039 (seq=20, in_flight=39) [CLASSIC]"
         "debug $base::stall_gate: wwan0: silence pull engaged (in-flight backlog: 39 in flight, 0 unproven sends)"
         "debug $base::stall_gate: wwan0: stall latch engaged (in-flight backlog: 39 in flight, 0 unproven sends, proof 1100 ms old), rejoin dwell now 1x"
@@ -85,7 +84,7 @@ test "the log says what happens to a link" {
         "info $base::reconnection: wwan0: Reconnection successful, resetting retry pacing"
         "debug $base: wwan0: warming complete, transitioning to Live"
         "debug $base: wwan0: warming timeout (5000ms), auto-promoting to Live"
-        "debug $base::reconnection: wwan0: Initial registration retry scheduled (next attempt in ~1s)"
+        "info $base::reconnection: wwan0: Reconnect attempt #1, next attempt in 5s"
     ]
     for i in 0..std.num.min(got.len(), want.len()) { assert got[i] == want[i] }
     assert got.len() == want.len()

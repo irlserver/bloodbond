@@ -32,6 +32,9 @@ pub const RECEIVER_ACK_INTERVAL_PACKETS: u32 = 10
 /// healthy links empty its packet log. Five ACK intervals is far enough that a live link has to lose
 /// a keepalive echo and several ACKs in a row to reach it.
 pub const STALL_MIN_UNPROVEN_SENDS: u32 = 50
+/// Unproven sends that one reported loss adds. The resend goes over another link, so it no longer
+/// counts here itself.
+pub const STALL_LOSS_WEIGHT: u32 = 2
 /// Shortest staleness for that condition: one keepalive period and half of the next.
 pub const STALL_UNPROVEN_STALE_FLOOR_MS: u64 = 1_500
 /// Round trips a burst of unproven sends gets to draw an answer, and the shortest such wait.

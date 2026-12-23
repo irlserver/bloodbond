@@ -3,29 +3,24 @@ namespace srtla_send
 
 const PACKET_LOG: str = "srtla_send::sender::packet_handler"
 
-/// Sends everything link `i` has queued. If the socket refuses, the link goes into recovery.
+/// Sends what link `i` has queued, as far as its socket takes it without waiting. The rest stays queued.
 ///
-/// Taking the batch already counts its packets as in flight, and only recovery clears that again, so
-/// every flush must come through here. What a partial send left over is dropped on purpose: the link
-/// is being reset, and SRT resends the hole over whichever links are healthy.
+/// One task serves every link, so waiting for room in one socket would stop the whole bond. A full socket
+/// is congestion. Any other error puts the link into recovery, which drops its queue: SRT resends the hole
+/// over whichever links are healthy.
 pub fn Uplinks.flush(mut u: Uplinks, i: u64, what: str, now_ms: u64) needs { UplinkIo } {
-    let batch = u.links[i].take_batch(now_ms)
-    if !batch.is_empty() {
-        try {
-            u.sockets[i].send_batch(batch, now_ms)?
-        } catch {
-            e => {
-                std.Log.log(.Warn, PACKET_LOG, "${u.links[i].label}: $what failed, marking for recovery: ${e.text()}")
-                u.links[i].recycle_batch(move batch)
-                u.recover(i)
-                return
-            }
+    try {
+        let sent = u.sockets[i].send_batch(u.links[i].packets_to_send(), now_ms)?
+        u.links[i].finish_flush(sent, now_ms)
+    } catch {
+        e => {
+            std.Log.log(.Warn, PACKET_LOG, "${u.links[i].label}: $what failed, marking for recovery: ${e.text()}")
+            u.recover(i)
         }
     }
-    u.links[i].recycle_batch(move batch)
 }
 
-/// Queues one packet from the encoder on link `to`, and flushes when that fills its batch.
+/// Queues one packet from the encoder on link `to`, and flushes when a whole batch has come together.
 ///
 /// Changing links does not flush the previous one. Each link fills its own batch and empties it in
 /// one system call, so spreading packets over links costs nothing extra.
@@ -41,7 +36,7 @@ pub fn Uplinks.forward(mut u: Uplinks, to: u64, packet: [u8], seq: Option<u32>, 
     // Whatever other links still hold was routed earlier and carries lower sequences. Left for the
     // timer it would arrive behind this batch and be reported lost.
     for i in 0..u.links.len() {
-        if i != to && u.links[i].has_batch_work() { u.flush(i, "ordering flush", now_ms) }
+        if i != to && u.links[i].has_queued_packets() { u.flush(i, "ordering flush", now_ms) }
     }
     u.flush(to, "batch flush", now_ms)
 }
@@ -77,6 +72,6 @@ pub fn Uplinks.send_probes(mut u: Uplinks, carrier: u64, packet: [u8], seq: u32,
 
 pub fn Uplinks.flush_all(mut u: Uplinks, now_ms: u64) needs { UplinkIo } {
     for i in 0..u.links.len() {
-        if u.links[i].has_batch_work() { u.flush(i, "periodic batch flush", now_ms) }
+        if u.links[i].has_queued_packets() { u.flush(i, "periodic batch flush", now_ms) }
     }
 }

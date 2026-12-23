@@ -129,7 +129,7 @@ test "the ACK of a resend settles it and times nothing" {
                     assert l.handle_nak(30, false, 1_020)
                     let packet: Vec<u8> = b"\x00\x00\x00\x1e\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
                     let _ = l.queue_data_packet(packet, .Some(30), 1_029)
-                    assert l.take_batch(1_029).len() == 1
+                    flush_all(mut l, 1_029)
                 } else {
                     l.register_packet(30, 1_029)
                 }
@@ -304,8 +304,8 @@ test "losses across the wrap are charged in sequence order" {
 
 test "arrivals count for the link they came in on, whatever its log holds" {
     let links = test_links(2, 1_000)
-    links[1].note_srtla_ack_arrival(3, 1_100)
-    links[1].note_srtla_ack_arrival(2, 1_200)
+    links[1].note_srtla_ack_arrival([1, 2, 3], 1_100)
+    links[1].note_srtla_ack_arrival([4, 5], 1_200)
     assert links[1].srtla_ack_entries_total == 5 && links[1].last_ack_or_rtt_sample_ms == 1_200
     assert links[1].last_srtla_ack_age_ms(1_250) == Option.Some(50)
     assert links[0].srtla_ack_entries_total == 0 && links[0].last_srtla_ack_age_ms(1_250) is .None
@@ -314,8 +314,8 @@ test "arrivals count for the link they came in on, whatever its log holds" {
 
 test "arrivals do not count before registration or without entries" {
     let l = test_link(1_000)
-    l.note_srtla_ack_arrival(0, 1_100)
+    l.note_srtla_ack_arrival([], 1_100)
     l.connected = false
-    l.note_srtla_ack_arrival(3, 1_100)
+    l.note_srtla_ack_arrival([1, 2, 3], 1_100)
     assert l.srtla_ack_entries_total == 0 && l.last_srtla_ack_ms == 0 && l.last_ack_or_rtt_sample_ms == 0
 }

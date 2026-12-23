@@ -38,9 +38,14 @@ pub struct Path {
     pub dead_from: u64
     pub dead_to: u64
     pub jitter: u64
+    /// While the link's socket is nearly full.
+    pub full_from: u64
+    pub full_to: u64
 }
 
 pub fn Path.dead(p: Path, now: u64) -> bool { now >= p.dead_from && now < p.dead_to }
+
+priv fn Path.full(p: Path, now: u64) -> bool { now >= p.full_from && now < p.full_to }
 
 pub struct Sim {
     pub rng: Rng
@@ -61,10 +66,12 @@ pub fn Sim.at(mut s: Sim, due: u64, move e: Event) { s.ring[due % RING].push(mov
 
 pub fn Sim.due(mut s: Sim, now: u64) -> Vec<Event> { std.mem.take(mut s.ring[now % RING]) }
 
-pub fn Sim.flush(mut s: Sim, i: u64, now: u64) needs { std.Log } {
-    let batch = s.links[i].take_batch(now)
-    let seqs = [wire.data_sequence(batch.packet(k)) ?? 0 for k in 0..batch.len()]
-    s.links[i].recycle_batch(move batch)
+/// Sends what the link has queued. A socket that is nearly full takes at most two packets.
+pub fn Sim.flush(mut s: Sim, i: u64, now: u64) {
+    let queued = s.links[i].packets_to_send().len()
+    let taken = if s.paths[i].full(now) { std.num.min(queued, s.rng.below(3)) } else { queued }
+    let seqs = [wire.data_sequence(s.links[i].batch.queued().packet(k)) ?? 0 for k in 0..taken]
+    s.links[i].finish_flush(taken, now)
     for seq in seqs {
         let lost = s.rng.below(1000) < s.paths[i].loss
         let jitter = s.rng.below(s.paths[i].jitter + 1)
@@ -84,7 +91,8 @@ pub fn Sim.forward(mut s: Sim, seq: u32, retransmit: bool, now: u64) needs { std
     packet[2] = (seq >> 8).to_u8()
     packet[3] = seq.to_u8()
     if retransmit { packet[4] = 4 }
-    let chosen = bond.choose_link(mut s.links, s.last, now, s.settings, retransmit)
+    let lost_on: Option<u64> = if retransmit { s.tracker.get(seq, now) } else { .None }
+    let chosen = bond.choose_link(mut s.links, s.last, now, s.settings, retransmit, lost_on)
     s.hash = (s.hash ^ (chosen ?? 255)).wrapping_mul(0x100_0000_01b3)
     let .Some(to) = chosen else {
         s.dropped += 1
@@ -96,7 +104,7 @@ pub fn Sim.forward(mut s: Sim, seq: u32, retransmit: bool, now: u64) needs { std
     s.tracker.insert(seq, s.links[to].conn_id, now)
     if full {
         for i in 0..s.links.len() {
-            if i != to && s.links[i].has_batch_work() { s.flush(i, now) }
+            if i != to && s.links[i].has_queued_packets() { s.flush(i, now) }
         }
         s.flush(to, now)
     }

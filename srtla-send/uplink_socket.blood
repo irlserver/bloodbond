@@ -42,7 +42,8 @@ pub fn UplinkSocket.rebuild(
     old.close()
 }
 
-/// Sends one datagram, waiting if the socket is full.
+/// Sends one control packet without waiting. A full socket is a failure: the same kind of packet is sent
+/// again later, and waiting here would hold up every other uplink.
 pub fn UplinkSocket.send(
     mut s: UplinkSocket, packet: [u8], now_ms: u64,
 ) needs { NetSys } fails { SocketFailure } {
@@ -50,13 +51,25 @@ pub fn UplinkSocket.send(
     s.note_sent(now_ms)
 }
 
-/// Sends a whole batch, waiting whenever the socket is full. A failure says how many had got away.
+/// Sends packets of `batch` until the socket is full, without waiting, and says how many it took. Any other
+/// failure says how many had got away.
 pub fn UplinkSocket.send_batch(
-    mut s: UplinkSocket, batch: bond.Drained, now_ms: u64,
-) needs { NetSys } fails { SocketFailure } {
-    let any = false
-    defer { if any { s.note_sent(now_ms) } }
-    send_batch_to(s.fd, s.remote, batch, mut s.table, || { any = true })?
+    mut s: UplinkSocket, batch: bond.Queue, now_ms: u64,
+) -> u64 needs { NetSys } fails { SocketFailure } {
+    let total = batch.len()
+    let sent: u64 = 0
+    while sent < total {
+        let n = try { send_some(s.fd, s.remote, batch, sent, mut s.table)? } catch {
+            std.os.Errno { code } => {
+                if is_send_buffer_full(code) { break }
+                fail .Batch { sent, total, code }
+            }
+        }
+        if n == 0 { break }
+        s.note_sent(now_ms)
+        sent += n
+    }
+    sent
 }
 
 /// Takes up to a batch of waiting datagrams from anyone, and says how many. 0 means none waited.
@@ -105,17 +118,7 @@ priv fn close_socket(move fd: std.os.Fd) needs { std.os.Libc } {
 priv fn send_datagram(
     fd: std.os.Fd, to: std.sys.SocketAddr, packet: [u8],
 ) needs { std.os.Libc } fails { SocketFailure } {
-    loop {
-        try {
-            let _ = std.os.send_to(fd, to, packet)?
-            return
-        } catch {
-            std.os.Errno { code } => {
-                if code != std.os.EAGAIN { fail .Os { code } }
-                wait_writable(fd)
-            }
-        }
-    }
+    try { let _ = std.os.send_to(fd, to, packet)? } catch { std.os.Errno { code } => fail .Os { code } }
 }
 
 /// A non-blocking UDP socket with large buffers, steered onto the interface that carries `ip`.

@@ -15,8 +15,9 @@ pub struct LinkStats {
     pub weight: u8
     /// What selection multiplies the score by. 1 while quality scoring is off.
     pub quality_multiplier: f64
-    /// Packets in flight above which the link is passed over. `.None` until it has a target rate.
-    pub in_flight_cap: Option<i32>
+    /// Packets on its path above which the link is passed over, and whether it has more now.
+    pub in_flight_cap: i32
+    pub over_in_flight_cap: bool
     pub verdict: Option<bond.LinkClassification>
     pub congestion: Option<bond.LinkCcSnapshot>
     pub measured: bond.Telemetry
@@ -59,8 +60,6 @@ pub fn StatsSnapshot.collect(
             .None => .None
         }
         let cc: Option<bond.LinkCcSnapshot> = match congestion { .Some(m) => m.get_cloned(l.conn_id), .None => .None }
-        let target_bps: u64 = match cc { .Some(c) => c.target_bps, .None => 0 }
-        let measured = l.telemetry(now_ms)
         snapshot.links.push(LinkStats {
             ip: l.local_ip
             label: l.label.clone()
@@ -70,10 +69,11 @@ pub fn StatsSnapshot.collect(
             in_flight: l.in_flight_packets
             weight: l.link_weight
             quality_multiplier: if snapshot.quality_enabled { bond.calculate_quality_multiplier(l, now_ms) } else { 1.0 }
-            in_flight_cap: bond.in_flight_cap_packets(target_bps, measured.rtt_min_ms)
+            in_flight_cap: l.in_flight_cap()
+            over_in_flight_cap: l.is_over_in_flight_cap()
             verdict
             congestion: cc
-            measured
+            measured: l.telemetry(now_ms)
         })
     }
     snapshot
@@ -155,7 +155,6 @@ priv fn link_members(l: LinkStats) -> Vec<JsonField> {
     ]
     push_verdict_members(mut fields, l.verdict)
     push_congestion_members(mut fields, l.congestion)
-    let cap = l.in_flight_cap ?? 0
     fields.append_move([
         JsonField { key: "batch_regime", json: json_str(m.batch_regime.name()) }
         JsonField { key: "stall_gated", json: "${m.stall_latched}" }
@@ -165,8 +164,8 @@ priv fn link_members(l: LinkStats) -> Vec<JsonField> {
         JsonField { key: "sole_carrier", json: "${m.sole_carrier}" }
         JsonField { key: "sole_carrier_excluded", json: "${m.sole_carrier_excluded}" }
         JsonField { key: "sole_carrier_elections", json: "${m.sole_carrier_elections}" }
-        JsonField { key: "in_flight_cap_packets", json: "${std.num.max(cap, 0)}" }
-        JsonField { key: "in_flight_cap_active", json: "${l.in_flight_cap is .Some && l.in_flight > cap}" }
+        JsonField { key: "in_flight_cap_packets", json: "${l.in_flight_cap}" }
+        JsonField { key: "in_flight_cap_active", json: "${l.over_in_flight_cap}" }
         JsonField { key: "data_packets_queued_total", json: "${m.data_packets_queued_total}" }
         JsonField { key: "srtla_ack_entries_total", json: "${m.srtla_ack_entries_total}" }
     ])

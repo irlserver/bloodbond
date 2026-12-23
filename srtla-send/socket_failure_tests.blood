@@ -28,8 +28,6 @@ test "a failed step reads as the outermost step, with the causes beneath it" {
 
 test "a broken batch says how far it got" {
     let why = os_error_text(std.os.EMSGSIZE)
-    assert SocketFailure.Batch { sent: 2, total: 5, code: .Some(std.os.EMSGSIZE) }.text()
+    assert SocketFailure.Batch { sent: 2, total: 5, code: std.os.EMSGSIZE }.text()
         == "2 of 5 datagrams sent before the socket failed: $why"
-    assert SocketFailure.Batch { sent: 0, total: 5, code: .None }.text()
-        == "0 of 5 datagrams sent before the socket failed: sendmmsg accepted no datagrams"
 }

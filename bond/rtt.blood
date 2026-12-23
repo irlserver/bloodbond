@@ -110,22 +110,23 @@ pub fn Rtt.queue_building_suspected(r: Rtt) -> bool {
     r.rtt_gradient_ms() > trip
 }
 
-/// The smoothed round trip, or 0 before the first sample. The filter can swing below zero after a
-/// sharp drop, so it is cut off there.
+/// The smoothed round trip, or 0 before the first sample.
+///
+/// After a sharp drop the filter overshoots, even below zero, which would read as never measured. The
+/// lowest recent sample is therefore the least it can be.
 @inline
-pub fn Rtt.smooth_rtt_ms(r: Rtt) -> f64 { r.kalman_rtt.value.max(0.0) }
+pub fn Rtt.smooth_rtt_ms(r: Rtt) -> f64 {
+    if r.kalman_rtt.initialized { r.kalman_rtt.value.max(r.rtt_min_fast_ms) } else { 0.0 }
+}
 
-/// The round trip a link that wants to rejoin is judged by: the smoothed one or the recent floor,
-/// whichever is lower.
+/// The round trip a link that wants to rejoin is judged by: the lowest recent sample, or 0 before the
+/// first one.
 ///
 /// Some receivers acknowledge only every tenth packet of a link, so the ACK for a packet sent before
 /// an outage comes back as late as the outage was long and inflates the smoothed value for seconds.
 /// The packet that completes a batch is answered at once and keeps the floor honest, while a link
 /// that really is late has no fast samples at all.
-pub fn Rtt.rejoin_rtt_ms(r: Rtt) -> f64 {
-    let smooth = r.smooth_rtt_ms()
-    if r.kalman_rtt.initialized && r.rtt_min_fast_ms > 0.0 { smooth.min(r.rtt_min_fast_ms) } else { smooth }
-}
+pub fn Rtt.rejoin_rtt_ms(r: Rtt) -> f64 { if r.kalman_rtt.initialized { r.rtt_min_fast_ms } else { 0.0 } }
 
 pub fn Rtt.clear_pending_keepalive(mut r: Rtt) {
     r.last_keepalive_sent_ms = 0

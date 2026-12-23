@@ -29,8 +29,11 @@ enum Ev {
     Echo { link: usize, data: Vec<u8> },
     Reg3 { link: usize },
 }
-struct Path { rtt: u64, loss: u64, us_per_packet: u64, next_free_us: u64, dead_from: u64, dead_to: u64, jitter: u64 }
-impl Path { fn dead(&self, now: u64) -> bool { now >= self.dead_from && now < self.dead_to } }
+struct Path { rtt: u64, loss: u64, us_per_packet: u64, next_free_us: u64, dead_from: u64, dead_to: u64, jitter: u64, full_from: u64, full_to: u64 }
+impl Path {
+    fn dead(&self, now: u64) -> bool { now >= self.dead_from && now < self.dead_to }
+    fn full(&self, now: u64) -> bool { now >= self.full_from && now < self.full_to }
+}
 const RING: usize = 8192;
 const T0: u64 = 1_000_000;
 
@@ -42,10 +45,14 @@ struct Sim {
 impl Sim {
     fn at(&mut self, due: u64, e: Ev) { self.ring[(due % RING as u64) as usize].push(e) }
     fn flush(&mut self, i: usize, now: u64) {
-        let b = self.conns[i].take_batch(now);
         let mut seqs = vec![];
-        for (d, _, _) in b.iter() { seqs.push(u32::from_be_bytes([d[0], d[1], d[2], d[3]])) }
-        self.conns[i].recycle_batch(b);
+        let (full, rng) = (self.paths[i].full(now), &mut self.rng);
+        let flushed = self.conns[i].flush_batch(now, |packets| {
+            let taken = if full { packets.len().min(rng.below(3) as usize) } else { packets.len() };
+            seqs.extend(packets[..taken].iter().map(|d| u32::from_be_bytes([d[0], d[1], d[2], d[3]])));
+            Ok::<_, std::convert::Infallible>(taken)
+        });
+        let Ok(()) = flushed;
         for seq in seqs {
             let lost = self.rng.below(1000) < self.paths[i].loss;
             let jit = self.rng.below(self.paths[i].jitter + 1);
@@ -66,6 +73,11 @@ impl Sim {
         if retransmit
             && let Some(b) = srtla_core::priority::select_best_path_override_idx(&self.conns, now, self.cfg.effective_quality_enabled())
         { sel = Some(b) }
+        if retransmit && !self.cfg.mode.is_classic()
+            && let Some(i) = sel
+            && self.tracker.get(seq, now) == Some(self.conns[i].conn_id)
+            && let Some(other) = srtla_core::priority::select_resend_idx(&self.conns, i, now)
+        { sel = Some(other) }
         self.hash = (self.hash ^ sel.map_or(255, |i| i as u64)).wrapping_mul(0x100000001b3);
         let Some(s) = sel else { self.dropped += 1; return };
         self.counts[s] += 1;
@@ -73,7 +85,7 @@ impl Sim {
         let full = self.conns[s].queue_data_packet(&pkt, Some(seq), now);
         self.tracker.insert(seq, self.conns[s].conn_id, now);
         if full {
-            for i in 0..self.conns.len() { if i != s && self.conns[i].has_batch_work(now) { self.flush(i, now) } }
+            for i in 0..self.conns.len() { if i != s && self.conns[i].has_queued_packets() { self.flush(i, now) } }
             self.flush(s, now);
         }
         for i in 0..self.conns.len() {
@@ -107,6 +119,9 @@ fn run(seed: u64, secs: u64, trace_from: u64) {
         let dead = rng.below(3) == 0;
         let from = T0 + 5000 + rng.below(20_000);
         let to = from + 300 + rng.below(12_000);
+        let fills = rng.below(3) == 0;
+        let full_from = T0 + 5000 + rng.below(40_000);
+        let full_to = full_from + 300 + rng.below(6_000);
         paths.push(Path {
             rtt: 10 + rng.below(if i % 2 == 0 { 120 } else { 900 }),
             loss: if rng.below(2) == 0 { 0 } else { rng.below(120) },
@@ -114,6 +129,7 @@ fn run(seed: u64, secs: u64, trace_from: u64) {
             next_free_us: 0,
             dead_from: if dead { from } else { u64::MAX }, dead_to: if dead { to } else { 0 },
             jitter: rng.below(30),
+            full_from: if fills { full_from } else { u64::MAX }, full_to: if fills { full_to } else { 0 },
         });
     }
     let cfg = ConfigSnapshot {
@@ -168,7 +184,7 @@ fn run(seed: u64, secs: u64, trace_from: u64) {
                 Ev::SrtlaAck { link, seqs } => {
                     let c = &mut s.conns[link];
                     c.note_packet_received(now);
-                    c.note_srtla_ack_arrival(seqs.len(), now);
+                    c.note_srtla_ack_arrival(&seqs, now);
                     for q in seqs {
                         if !s.conns[link].handle_srtla_ack_specific(q as i32, classic, now) {
                             for i in 0..n { if i != link && s.conns[i].handle_srtla_ack_foreign(q as i32) { break } }
@@ -225,14 +241,14 @@ fn run(seed: u64, secs: u64, trace_from: u64) {
         if flush_at == 0 && s.conns.iter().any(|c| c.needs_flush_timer()) { flush_at = now + 15 }
         if flush_at != 0 && now >= flush_at {
             flush_at = 0;
-            for i in 0..n { if s.conns[i].has_batch_work(now) { s.flush(i, now) } }
+            for i in 0..n { if s.conns[i].has_queued_packets() { s.flush(i, now) } }
             for c in s.conns.iter_mut() { c.expire_pending_naks(now) }
         }
         if step >= trace_from {
             print!("ms {step} hash {:016x}", s.hash);
             for (i, c) in s.conns.iter().enumerate() {
-                print!(" | {i} n {} win {} fl {} log {} probes {} naks {} rtt {:?} q {:?}", s.counts[i], c.window, c.in_flight_packets,
-                    c.packet_log.len(), c.probe_log.len(), c.pending_naks.len(), c.telemetry(now).rtt_ms, c.telemetry(now).bytes_sent_total);
+                print!(" | {i} n {} win {} fl {} log {} probes {} naks {} rtt {:?} q {:?} path {}", s.counts[i], c.window, c.in_flight_packets,
+                    c.packet_log.len(), c.probe_log.len(), c.pending_naks.len(), c.telemetry(now).rtt_ms, c.telemetry(now).bytes_sent_total, c.packets_on_path());
             }
             println!();
         }
@@ -240,23 +256,18 @@ fn run(seed: u64, secs: u64, trace_from: u64) {
             for i in 0..n {
                 let up = !s.paths[i].dead(now);
                 let rtt = s.paths[i].rtt;
-                if s.conns[i].is_timed_out(now) {
-                    if s.conns[i].try_begin_reconnect(now) {
-                        s.conns[i].reset_for_reconnect(now);
-                        let id = s.conns[i].conn_id;
-                        s.tracker.remove_connection(id);
-                        if up { s.at(now + rtt, Ev::Reg3 { link: i }) }
-                        println!("  reconnect {i}");
-                    } else if s.conns[i].try_begin_probe(now) {
-                        if up { s.at(now + rtt, Ev::Reg3 { link: i }) }
-                        println!("  probe {i}");
-                    }
-                    continue;
+                let timed_out = s.conns[i].check_timeout(s.cfg.conn_timeout_ms, now);
+                if timed_out && s.conns[i].try_begin_reconnect(now) {
+                    s.conns[i].reset_for_reconnect(now);
+                    let id = s.conns[i].conn_id;
+                    s.tracker.remove_connection(id);
+                    println!("  reconnect {i}");
                 }
-                if s.conns[i].try_begin_refresh(now) {
+                if !s.conns[i].is_answered(now) {
                     if up { s.at(now + rtt, Ev::Reg3 { link: i }) }
-                    println!("  refresh {i}");
+                    println!("  register {i}");
                 }
+                if timed_out { continue }
                 if let Some(k) = s.conns[i].housekeeping_tick(classic, now) {
                     if up { s.at(now + rtt, Ev::Echo { link: i, data: k.to_vec() }) }
                     println!("  keepalive {i} {}", k.iter().skip(10).map(|b| format!("{b:02x}")).collect::<String>());
@@ -280,14 +291,14 @@ fn run(seed: u64, secs: u64, trace_from: u64) {
                 let t = c.telemetry(now);
                 let k = &snaps[&c.conn_id];
                 let e = &cl.per_link.iter().find(|e| e.conn_id == c.conn_id);
-                println!("  {i} n {} win {} fl {} up {} rtt {:?} min {:?} vel {:?} jit {:?} stable {} est {:?} at {} qb {} nak {} burst {} since {} bps {:?} bytes {} score {} regime {} stall {} {} sil {} sole {} {} {} q {} a {} age {} w {:?} cc {} {} {} {:?} {:?} {:?} {} {:?} {} weak {}",
+                println!("  {i} n {} win {} fl {} up {} rtt {:?} min {:?} vel {:?} jit {:?} stable {} est {:?} at {} qb {} nak {} burst {} since {} bps {:?} bytes {} score {} regime {} stall {} {} sil {} sole {} {} {} q {} a {} age {} w {:?} cc {} {} {} {:?} {:?} {:?} {} {:?} {} path {} cap {} due {} weak {}",
                     s.counts[i], c.window, c.in_flight_packets, c.connected, t.rtt_ms, t.rtt_min_ms, t.rtt_velocity, t.rtt_jitter_ms, t.rtt_stable,
                     t.estimated_rtt_ms, t.last_rtt_measurement_ms, t.queue_building_suspected, t.nak_count, t.nak_burst_count,
                     t.time_since_last_nak_ms.map_or(-1, |x| x as i64), t.bitrate_bps, t.bytes_sent_total, t.base_score, t.batch_regime,
                     t.stall_latched, t.stall_gate_events, t.silence_pulls, t.sole_carrier, t.sole_carrier_excluded, t.sole_carrier_elections,
                     t.data_packets_queued_total, t.srtla_ack_entries_total, t.last_srtla_ack_age_ms.map_or(-1, |x| x as i64),
                     c.phase_weight(), k.state.as_str(), k.climb_mode.as_str(), k.target_bps, k.rtt_ewma_ms, k.rtt_var_ms, k.rtt_min_ms, k.loss_permille,
-                    k.loss_ewma, k.loss_degraded, e.map_or("-".into(), |e| format!("{} {} {} {}", e.weak, e.reason.is_delay(), e.share_permille, e.threshold_permille)));
+                    k.loss_ewma, k.loss_degraded, c.packets_on_path(), c.in_flight_cap(), c.unproven_sends, e.map_or("-".into(), |e| format!("{} {} {} {}", e.weak, e.reason.is_delay(), e.share_permille, e.threshold_permille)));
             }
         }
     }

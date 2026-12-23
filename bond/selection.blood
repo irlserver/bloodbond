@@ -22,14 +22,18 @@ pub fn select_connection_idx(mut links: [Link], last_idx: Option<u64>, now_ms: u
 
 /// Updates every link's stall state and decides which links are held out for it.
 ///
-/// A link is only held out while another one is healthy, so the last usable link always stays and the
-/// selectors can skip a gated link without a second thought. Also passes the settings that the
+/// A link is only held out while another one can carry, so the last usable link always stays and the
+/// selectors can skip a gated link without a second thought. A healthy link that pauses for a moment does
+/// not send the stream back into a dead one. Also passes the settings that the
 /// timeout and rejoin checks read on to each link.
 priv fn apply_stall_gate(mut links: [Link], now_ms: u64, s: Settings) needs { std.Log } {
     let any_healthy = false
+    let any_unlatched = false
     for l in mut links {
-        if l.refresh_stall_state(now_ms, s) { any_healthy = true }
+        if !l.refresh_stall_state(now_ms, s) { continue }
+        any_unlatched = true
+        if !l.silence_pulled { any_healthy = true }
     }
     if !s.stall_deselect { return }
-    for l in mut links { l.apply_stall_gate_decision(any_healthy) }
+    for l in mut links { l.apply_stall_gate_decision(any_healthy, any_unlatched) }
 }

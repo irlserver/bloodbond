@@ -7,13 +7,11 @@ namespace bond
 
 priv const ENHANCED_LOG: str = "srtla_core::selection::enhanced"
 
-/// Packets a link may have in flight, in multiples of what fits on its path at its target rate. The
-/// slack is for bursts.
-priv const IN_FLIGHT_CAP_BDP_MULT: f64 = 1.5
 /// How much better another link must score before selection leaves the current one.
 priv const SWITCH_THRESHOLD: f64 = 1.10
-/// Least a link at its target rate keeps of its score. It needs some traffic to show it has recovered.
-priv const CC_SOFT_CAP_FLOOR: f64 = 0.10
+/// Least a link that fills up keeps of its score. Full links still have to be ranked against each other
+/// when none has room.
+priv const FULL_LINK_MULTIPLIER: f64 = 0.10
 /// What a link that is weak for its small share keeps of its score. A trickle lets it earn the share
 /// back. With none it would stay weak for good.
 priv const GATED_LINK_PENALTY: f64 = 0.02
@@ -27,8 +25,10 @@ priv const HELD_OUT_REJOIN_RAMP_MS: u64 = 2000
 
 /// The best link by quality-weighted score, unless the current one is nearly as good.
 ///
-/// A late link is held out while a healthy one has room, because every packet it carries is a gap the
-/// receiver waits for. When no link is healthy, one is elected to carry everything.
+/// A late link is second choice: it is held out while a healthy one has room, because every packet it
+/// carries is a gap the receiver waits for. When the healthy ones are full it takes the overflow, up to
+/// its own cap. That much may still arrive in time, and more cannot. When no link is healthy, one is
+/// elected to carry everything and the others are second choice.
 @inline
 pub fn select_enhanced(mut links: [Link], last_idx: Option<u64>, now_ms: u64, quality_enabled: bool) -> Option<u64>
     needs { std.Log }
@@ -37,19 +37,27 @@ pub fn select_enhanced(mut links: [Link], last_idx: Option<u64>, now_ms: u64, qu
     let any_with_room = for l in links {
         if !can_carry(l, now_ms) || l.weak || l.loss_degraded { continue }
         any_healthy = true
-        if !in_flight_cap_exceeded(l) { break true }
+        if !l.is_over_in_flight_cap() { break true }
     } else { false }
     let carrier = elect_sole_carrier(mut links, now_ms, any_healthy)
+    let first_choice_has_room = match carrier {
+        .Some(c) => !links[c].is_over_in_flight_cap()
+        .None => any_with_room
+    }
 
     let best: Option<u64> = .None
     let best_score = -1.0
     let current_score: Option<f64> = .None
     for i in 0..links.len() {
         let usable = can_carry(links[i], now_ms)
-        let outvoted = match carrier { .Some(c) => c != i, .None => false }
-        let excluded = usable && (outvoted || any_with_room && links[i].is_late_for_exclusion())
+        let full = links[i].is_over_in_flight_cap()
+        let second_choice = match carrier {
+            .Some(c) => c != i
+            .None => any_healthy && links[i].is_late_for_exclusion()
+        }
+        let excluded = usable && second_choice && (first_choice_has_room || full)
         links[i].set_quality_excluded(excluded, now_ms, HELD_OUT_REJOIN_RAMP_MS)
-        if !usable || excluded || any_with_room && in_flight_cap_exceeded(links[i]) { continue }
+        if !usable || excluded || any_with_room && full { continue }
 
         let gate = if any_with_room && links[i].weak { GATED_LINK_PENALTY } else { 1.0 }
         let score = enhanced_score(mut links[i], now_ms, quality_enabled, gate)
@@ -76,10 +84,10 @@ priv fn can_carry(l: Link, now_ms: u64) -> bool {
 @inline
 priv fn enhanced_score(mut l: Link, now_ms: u64, quality_enabled: bool, gate: f64) -> f64 needs { std.Log } {
     let base = l.effective_base_score(now_ms)
-    let cap = cc_soft_cap_multiplier(l)
-    if !quality_enabled { return base * cap * gate }
+    let room = room_multiplier(l)
+    if !quality_enabled { return base * room * gate }
     let quality = l.cached_quality_multiplier(now_ms, calculate_quality_multiplier)
-    let score = base * quality * cap * gate
+    let score = base * quality * room * gate
     if quality < 1.0 && std.Log.enabled(.Debug, ENHANCED_LOG) { log_quality_state(l, quality, base, score, now_ms) }
     score
 }
@@ -157,33 +165,11 @@ priv fn elect_sole_carrier(mut links: [Link], now_ms: u64, any_healthy: bool) ->
     carrier
 }
 
-/// Most packets a link should have in flight: what fits on its path at its target rate, with some
-/// slack, and at least one. `.None` while the link has no target.
-///
-/// It scales with the link's own round trip, so a satellite link gets the deep pipe it needs and a
-/// fibre link does not build a queue.
-pub fn in_flight_cap_packets(cc_target_bps: u64, rtt_min_ms: f64) -> Option<i32> {
-    if cc_target_bps == 0 { return .None }
-    let rtt_ms = if is_finite(rtt_min_ms) && rtt_min_ms > 0.0 { rtt_min_ms } else { 1.0 }
-    let bytes = cc_target_bps.to_f64() * (rtt_ms / 1000.0) / 8.0 * IN_FLIGHT_CAP_BDP_MULT
-    .Some(std.num.max((bytes / SRT_PAYLOAD_BYTES.to_f64()).to_i32(), 1))
-}
-
+/// How much of its score a link keeps as it fills up: all of it when empty, falling to
+/// `FULL_LINK_MULTIPLIER` at its in-flight cap, so that traffic moves on before a queue builds.
 @inline
-pub fn in_flight_cap_exceeded(l: Link) -> bool {
-    match in_flight_cap_packets(l.cc_target_bps, l.rtt.rtt_min_ms) {
-        .Some(cap) => l.in_flight_packets > cap
-        .None => false
-    }
-}
-
-/// How much of its score a link keeps as its throughput nears its target. 1 without a target or
-/// traffic.
-priv fn cc_soft_cap_multiplier(l: Link) -> f64 {
-    let measured = l.bitrate.current_bitrate_bps
-    if l.cc_target_bps == 0 || measured <= 0.0 { return 1.0 }
-    let target = l.cc_target_bps.to_f64()
-    ((target - measured) / target).max(CC_SOFT_CAP_FLOOR)
+priv fn room_multiplier(l: Link) -> f64 {
+    (1.0 - l.packets_on_path().to_f64() / l.in_flight_cap().to_f64()).max(FULL_LINK_MULTIPLIER)
 }
 
 priv fn log_hysteresis(current: f64, best: f64) needs { std.Log } {

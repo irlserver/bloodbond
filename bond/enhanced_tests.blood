@@ -156,16 +156,34 @@ test "a late or lossy link is held out while a healthy one has room, then ramps 
     }
 }
 
-test "a late or lossy link carries when the only healthy one is over its cap" {
+test "a late or lossy link takes the overflow of a full one, up to its own cap" {
     provide { std.Log.Null } {
         for lossy in [false, true] {
-            let links = idle_and_busy()
+            let links = test_links(2, 100_000)
             if lossy { links[0].loss_degraded = true } else { mark_late(mut links[0]) }
-            links[1].cc_target_bps = 1_000_000
-            assert in_flight_cap_exceeded(links[1])
+            fill_path(mut links[1], IN_FLIGHT_CAP_MIN_PACKETS + 1)
+            assert links[1].is_over_in_flight_cap()
             assert select_enhanced(mut links, .None, 100_000, true) == .Some(0)
             assert !links[0].quality_excluded
+
+            fill_path(mut links[0], IN_FLIGHT_CAP_MIN_PACKETS + 1)
+            fill_path(mut links[1], 200)
+            assert select_enhanced(mut links, .None, 100_000, true) == .Some(1)
+            assert links[0].quality_excluded
         }
+    }
+}
+
+/// Holding the second link out completely would keep alive the queue that made the first one fail.
+test "a full sole carrier overflows onto the link that is held out" {
+    provide { std.Log.Null } {
+        let links = failing_pair([100.0, 900.0])
+        assert select_enhanced(mut links, .None, 100_000, true) == .Some(0)
+        assert links[1].quality_excluded
+        fill_path(mut links[0], IN_FLIGHT_CAP_MIN_PACKETS + 1)
+        assert select_enhanced(mut links, .None, 100_000, true) == .Some(1)
+        fill_path(mut links[1], IN_FLIGHT_CAP_MIN_PACKETS + 1)
+        assert select_enhanced(mut links, .None, 100_000, true) == .Some(0)
     }
 }
 
@@ -188,37 +206,34 @@ test "when every link is late one of them still carries" {
     }
 }
 
-/// The soft cap of a link with this target and throughput.
-fn soft_cap(target_bps: u64, measured_bps: f64) -> f64 {
+/// A link that delivers `pps` packets a second over a round trip of `rtt_ms`.
+fn delivering(pps: u64, rtt_ms: u64) -> Link {
+    let l = test_link(1_000)
+    l.rtt.update_estimate(rtt_ms, 1_000)
+    let seqs = [0u32 for _ in 0..pps / 10]
+    for i in 0..=10u64 { l.note_srtla_ack_arrival(seqs, 1_000 + i * 100) }
+    l
+}
+
+test "the in-flight cap follows what the link delivers and its round trip" {
+    assert test_link(1_000).in_flight_cap() == IN_FLIGHT_CAP_MIN_PACKETS
+    assert delivering(1_000, 50).in_flight_cap() == 75
+    assert delivering(1_000, 200).in_flight_cap() == 300
+    // Batches and the pace of the ACKs keep packets on the path for longer than 1 ms.
+    assert delivering(1_000, 1).in_flight_cap() == 37
+}
+
+test "bytes put on a slow link do not raise its cap" {
+    let l = delivering(10, 600)
+    l.bitrate.current_bitrate_bps = 20_000_000.0
+    assert l.in_flight_cap() == IN_FLIGHT_CAP_MIN_PACKETS
+}
+
+test "a link that fills up loses score down to a floor" {
     let l = test_link(100_000)
-    l.cc_target_bps = target_bps
-    l.bitrate.current_bitrate_bps = measured_bps
-    cc_soft_cap_multiplier(l)
-}
-
-test "a link gives up score as it nears its target rate" {
-    assert soft_cap(0, 0.0) == 1.0 && soft_cap(0, 5_000_000.0) == 1.0
-    assert soft_cap(1_000_000, 0.0) == 1.0
-    assert soft_cap(1_000_000, 500_000.0) == 0.5
-    assert soft_cap(1_000_000, 1_000_000.0) == CC_SOFT_CAP_FLOOR
-    assert soft_cap(1_000_000, 3_000_000.0) == CC_SOFT_CAP_FLOOR
-}
-
-test "the in-flight cap follows the target rate and the round trip" {
-    assert in_flight_cap_packets(0, 50.0) is .None
-    assert in_flight_cap_packets(100_000, 20.0) == .Some(1)
-    assert in_flight_cap_packets(10_000_000, 50.0) == .Some(71)
-    assert in_flight_cap_packets(10_000_000, 200.0) == .Some(284)
-}
-
-test "a link may fill its in-flight cap but not pass it" {
-    let l = test_link(100_000)
-    l.in_flight_packets = 10_000
-    assert !in_flight_cap_exceeded(l)
-    l.cc_target_bps = 10_000_000
-    let cap = in_flight_cap_packets(l.cc_target_bps, l.rtt.rtt_min_ms) ?? 0
-    l.in_flight_packets = cap
-    assert !in_flight_cap_exceeded(l)
-    l.in_flight_packets = cap + 1
-    assert in_flight_cap_exceeded(l)
+    assert room_multiplier(l) == 1.0
+    fill_path(mut l, IN_FLIGHT_CAP_MIN_PACKETS / 2)
+    assert (room_multiplier(l) - 0.5).abs() < 0.01
+    fill_path(mut l, 1_000)
+    assert room_multiplier(l) == FULL_LINK_MULTIPLIER
 }

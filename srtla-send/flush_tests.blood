@@ -54,12 +54,12 @@ test "a full batch takes older packets on other links out first" {
         b.uplinks.forward(1, data_packet(100), .Some(100), T0)
         let seq: u32 = 101
         b.uplinks.forward(0, data_packet(seq), .Some(seq), T0 + 1)
-        while b.uplinks.links[0].has_batch_work() && seq < 200 {
+        while b.uplinks.links[0].has_queued_packets() && seq < 200 {
             seq += 1
             b.uplinks.forward(0, data_packet(seq), .Some(seq), T0 + 1)
         }
-        assert !b.uplinks.links[0].has_batch_work()
-        assert !b.uplinks.links[1].has_batch_work() && b.uplinks.links[1].connected
+        assert !b.uplinks.links[0].has_queued_packets()
+        assert !b.uplinks.links[1].has_queued_packets() && b.uplinks.links[1].connected
         let sent = b.arrived()?
         assert [wire.data_sequence(p) ?? 0 for p in sent] == [s for s in 100u32..seq + 1]
     }
@@ -72,7 +72,7 @@ test "changing links below the threshold sends nothing yet" {
         b.keep_alive(T0)
         b.uplinks.forward(1, data_packet(200), .Some(200), T0)
         b.uplinks.forward(0, data_packet(201), .Some(201), T0 + 1)
-        for l in b.uplinks.links { assert l.has_batch_work() && l.in_flight_packets == 0 }
+        for l in b.uplinks.links { assert l.has_queued_packets() && l.in_flight_packets == 0 }
         assert b.arrived()?.is_empty()
     }
 }

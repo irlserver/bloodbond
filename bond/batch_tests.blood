@@ -29,65 +29,84 @@ test "both regime thresholds belong to the quieter side" {
     assert Regime.HighLoad.name() == "high_load"
 }
 
+/// Queues packets with these sequences, each holding only its own number.
+fn queue_numbers(mut b: Batch, from: u32, to: u32) {
+    for seq in from..to { let _ = b.queue_packet([seq.to_u8()], .Some(seq), 0) }
+}
+
+fn queued_numbers(b: Batch) -> Vec<u32> { [b.queued().packet(i)[0].to_u32() for i in 0..b.queued().len()] }
+
 test "a queue is due 15 ms after the last send and never when empty" {
-    provide { std.Log.Null } {
-        let b = Batch.new()
-        assert !b.needs_time_flush(1_000)
-        let _ = b.queue_packet(b"ab", .Some(1), 0)
-        assert !b.needs_time_flush(14) && b.needs_time_flush(15)
-        let _ = b.drain(100)
-        let _ = b.queue_packet(b"cd", .Some(2), 101)
-        assert !b.needs_time_flush(114) && b.needs_time_flush(115)
-    }
+    let b = Batch.new()
+    assert !b.needs_time_flush(1_000)
+    let _ = b.queue_packet(b"ab", .Some(1), 0)
+    assert !b.needs_time_flush(14) && b.needs_time_flush(15)
+    b.finish_flush(1, 100)
+    let _ = b.queue_packet(b"cd", .Some(2), 101)
+    assert !b.needs_time_flush(114) && b.needs_time_flush(115)
 }
 
-test "drained packets keep their bytes, sequences and times" {
-    provide { std.Log.Null } {
-        let b = Batch.new()
-        let _ = b.queue_packet(b"abc", .Some(7), 10)
-        let _ = b.queue_packet(b"", .None, 11)
-        let _ = b.queue_packet(b"de", .Some(9), 12)
-        let sent = b.drain(20)
-        assert !b.has_queued_packets() && sent.len() == 3
-        assert sent.packet(0) == b"abc" && sent.packet(1).is_empty() && sent.packet(2) == b"de"
-        assert sent.sequence(0) == Option.Some(7) && sent.sequence(1) is .None
-        assert sent.queued_ms(2) == 12
-        assert b.drain(21).is_empty()
-    }
+test "queued packets keep their bytes, sequences and times" {
+    let b = Batch.new()
+    let _ = b.queue_packet(b"abc", .Some(7), 10)
+    let _ = b.queue_packet(b"", .None, 11)
+    let _ = b.queue_packet(b"de", .Some(9), 12)
+    assert b.queued().len() == 3
+    assert b.queued().packet(0) == b"abc" && b.queued().packet(1).is_empty() && b.queued().packet(2) == b"de"
+    assert b.queued().sequence(0) == Option.Some(7) && b.queued().sequence(1) is .None
+    assert b.queued().queued_ms(2) == 12
+    b.finish_flush(3, 20)
+    assert !b.has_queued_packets() && b.queued().is_empty()
 }
 
-test "a recycled batch is empty and does not replace packets queued since" {
-    provide { std.Log.Null } {
-        let b = Batch.new()
-        let _ = b.queue_packet(b"abc", .Some(1), 0)
-        let first = b.drain(1)
-        b.recycle(move first)
-        assert !b.has_queued_packets()
-        let _ = b.queue_packet(b"xy", .Some(2), 2)
-        let second = b.drain(3)
-        assert second.len() == 1 && second.packet(0) == b"xy"
-        let _ = b.queue_packet(b"z", .Some(3), 4)
-        b.recycle(move second)
-        assert b.queued_count() == 1 && b.drain(5).packet(0) == b"z"
-    }
+test "refused packets stay queued in order, and the next flush waits for another whole batch" {
+    let b = Batch.new()
+    queue_numbers(mut b, 0, 16)
+    b.finish_flush(5, 10)
+    for seq in 16..31u32 { assert !b.queue_packet([seq.to_u8()], .Some(seq), 10) }
+    assert b.queue_packet([31], .Some(31), 10)
+    assert queued_numbers(b) == [seq for seq in 5..32u32]
+    assert b.queued().sequence(0) == Option.Some(5)
+    b.finish_flush(27, 20)
+    assert !b.has_queued_packets()
 }
 
-/// Queues, drains and recycles one batch of 16 packets.
+/// A new session may start below the last ACK of the old one, so a packet that was never offered to the
+/// kernel is always sent.
+test "only refused packets are dropped when another link delivered them" {
+    let b = Batch.new()
+    queue_numbers(mut b, 0, 8)
+    b.finish_flush(2, 10)
+    queue_numbers(mut b, 8, 12)
+    b.discard_refused { seq => seq <= 4 || seq >= 10 }
+    assert queued_numbers(b) == [5, 6, 7, 8, 9, 10, 11]
+    b.finish_flush(1, 20)
+    assert queued_numbers(b) == [6, 7, 8, 9, 10, 11]
+}
+
+test "a refused control packet is never dropped" {
+    let b = Batch.new()
+    let _ = b.queue_packet(b"control", .None, 0)
+    let _ = b.queue_packet(b"one", .Some(1), 0)
+    let _ = b.queue_packet(b"two", .Some(2), 0)
+    b.finish_flush(0, 0)
+    b.discard_refused { seq => seq == 1 }
+    assert b.queued().len() == 2 && b.queued().packet(0) == b"control" && b.queued().packet(1) == b"two"
+    assert b.queued().sequence(1) == Option.Some(2)
+}
+
+/// Queues and sends one batch of 16 packets.
 @budget(max_heap_allocs: 0)
-fn send_one_batch(mut b: Batch, packet: [u8]) needs { std.Log } {
+fn send_one_batch(mut b: Batch, packet: [u8]) {
     for i in 0..16u32 { let _ = b.queue_packet(packet, .Some(i), 0) }
-    let sent = b.drain(1)
-    b.recycle(move sent)
+    b.finish_flush(16, 1)
 }
 
 test "sending in a steady state does not allocate" {
-    provide { std.Log.Null } {
-        let b = Batch.new()
-        let packet: [u8; 1316] = [0; 1316]
-        for i in 0..16u32 { let _ = b.queue_packet(packet, .Some(i), 0) }
-        let warm = b.drain(1)
-        b.recycle(move warm)
-        for _ in 0..4u64 { send_one_batch(mut b, packet) }
-        assert !b.has_queued_packets()
-    }
+    let b = Batch.new()
+    let packet: [u8; 1316] = [0; 1316]
+    for i in 0..16u32 { let _ = b.queue_packet(packet, .Some(i), 0) }
+    b.finish_flush(16, 1)
+    for _ in 0..4u64 { send_one_batch(mut b, packet) }
+    assert !b.has_queued_packets()
 }

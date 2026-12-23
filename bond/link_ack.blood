@@ -62,13 +62,17 @@ pub fn Link.handle_srt_ack(mut l: Link, ack: i32, now_ms: u64, owns_acked_seq: b
 /// one for a resend, because a receiver repeats its report until the resend arrives. It sets one for
 /// a first send aside: the receiver reports a gap as soon as a later sequence arrives on any link, so
 /// links that overtake each other by a fraction of a millisecond look like loss.
+///
+/// The resend goes over another link, so the loss itself has to count against a link that has proved
+/// nothing since. Otherwise a dead link would be noticed later.
 pub fn Link.handle_nak(mut l: Link, seq: i32, classic: bool, now_ms: u64) -> bool needs { std.Log } {
     let .Some(sent) = l.packet_log.remove(seq) else { return false }
     l.recount_in_flight()
     if classic {
         l.congestion.handle_nak(mut l.window, seq, l.label, now_ms)
-    } else if sent is .Some(sent_ms) && !l.pending_naks.contains(seq) {
-        l.pending_naks.insert(seq, PendingNak { sent_ms, nak_ms: now_ms })
+    } else if sent is .Some(sent_ms) {
+        if l.unproven_sends > 0 { l.unproven_sends = l.unproven_sends.saturating_add(STALL_LOSS_WEIGHT) }
+        if !l.pending_naks.contains(seq) { l.pending_naks.insert(seq, PendingNak { sent_ms, nak_ms: now_ms }) }
     }
     true
 }
@@ -181,16 +185,17 @@ pub fn Link.note_delivery_proof(mut l: Link, now_ms: u64) {
     l.first_unproven_send_ms = 0
 }
 
-/// Counts the `entries` of one SRTLA ACK that arrived on this link.
+/// Takes in one SRTLA ACK for `seqs` that arrived on this link.
 ///
 /// The receiver sends one only after packets arrived on the link, so it is proof of delivery even when
 /// none of its sequences are in the log any more. That is normal for a link with a slow return path,
 /// because the SRT ACK over a faster link gets here first. Ignored before registration.
 @inline
-pub fn Link.note_srtla_ack_arrival(mut l: Link, entries: u64, now_ms: u64) {
-    if !l.connected || entries == 0 { return }
-    l.srtla_ack_entries_total = l.srtla_ack_entries_total.saturating_add(entries)
+pub fn Link.note_srtla_ack_arrival(mut l: Link, seqs: [u32], now_ms: u64) {
+    if !l.connected || seqs.is_empty() { return }
+    l.srtla_ack_entries_total = l.srtla_ack_entries_total.saturating_add(seqs.len)
     l.last_srtla_ack_ms = now_ms
+    l.delivery.on_ack(seqs, now_ms)
     l.note_delivery_proof(now_ms)
 }
 

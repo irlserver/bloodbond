@@ -26,7 +26,7 @@ test "the four arguments are enough" {
     let o = typed_options("")
     assert o.listen_port == 5000 && o.receiver_host == "rec.example"
     assert o.receiver_port == 5001 && o.ips_file == "ips.txt"
-    assert o.tuning == Tuning {} && !o.no_rehome
+    assert o.tuning == Tuning {}
     assert o.config_file is .None && o.control_socket is .None
 }
 
@@ -36,10 +36,10 @@ test "every option is read, with its value attached or apart" {
         .concat("--config a.toml --control-socket=/tmp/s --priority-bind 127.0.0.1:07 --metrics-bind [::1]:9"))
     assert o.tuning == Tuning {
         mode: .Some(.Classic), no_quality: .Some(true), no_stall_deselect: .Some(true)
-        stall_min_in_flight: .Some(-3), stall_ack_stale_ms: .Some(2000), conn_timeout_ms: .Some(8000)
+        stall_min_in_flight: .Some(-3), stall_ack_stale_ms: .Some(2000), conn_timeout_ms: .Some(8000), no_rehome: .Some(true)
         listen_addr: .Some(std.sys.IpAddr.parse("::1")?)
     }
-    assert o.no_rehome && o.config_file == .Some("a.toml") && o.control_socket == .Some("/tmp/s")
+    assert o.config_file == .Some("a.toml") && o.control_socket == .Some("/tmp/s")
     assert o.priority_bind == .Some(std.sys.SocketAddr.parse("127.0.0.1:7")?)
     assert o.metrics_bind == .Some(std.sys.SocketAddr.parse("[::1]:9")?)
 }

@@ -79,7 +79,7 @@ pub fn merge_startup(move typed: CliOptions, file: Tuning) -> Startup {
         control_socket: typed.control_socket
         priority_bind: typed.priority_bind
         metrics_bind: typed.metrics_bind
-        rehome: !typed.no_rehome
+        rehome: !(cli.no_rehome ?? file.no_rehome ?? false)
     }
 }
 

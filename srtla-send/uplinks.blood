@@ -116,6 +116,38 @@ pub fn Uplinks.remove(mut u: Uplinks, mut poller: std.sys.Poller, i: u64) needs 
     socket.close()
 }
 
+/// Sends what link `i` needs to get registered, if anything.
+pub fn Uplinks.send_registration(mut u: Uplinks, i: u64, now_ms: u64) needs { UplinkIo } {
+    let conn_id = u.links[i].conn_id
+    let .Some(packet) = u.registration.packet_for(conn_id) else { return }
+    try { u.sockets[i].send(packet, now_ms)? } catch {
+        e => {
+            if std.Log.enabled(.Debug, UPLINKS_LOG) {
+                std.Log.log(.Debug, UPLINKS_LOG, "${u.links[i].label}: failed to send a registration: ${e.text()}")
+            }
+            u.registration.send_failed(conn_id)
+        }
+    }
+}
+
+/// Sends every link's registration after the handshake moved on.
+///
+/// The receiver drops the payload of a link until it has registered with a `new_group`, and nothing it has
+/// in flight will be acknowledged, so registered links start over then.
+pub fn Uplinks.register_all(mut u: Uplinks, new_group: bool, now_ms: u64) needs { UplinkIo } {
+    for i in 0..u.links.len() {
+        if new_group && u.links[i].connected { u.links[i].mark_for_recovery() }
+        u.send_registration(i, now_ms)
+    }
+}
+
+/// Tells the handshake how many registered links the receiver answers.
+pub fn Uplinks.count_answered(mut u: Uplinks, now_ms: u64) needs { std.Log } {
+    let count: u64 = 0
+    for l in u.links { if l.is_answered(now_ms) { count += 1 } }
+    u.registration.set_active_connections(count)
+}
+
 /// Resets link `i` after a send failed or its socket could not be rebuilt.
 ///
 /// The tracker must forget the link as well: it would otherwise charge later NAKs to a link that no

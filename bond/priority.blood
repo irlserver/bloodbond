@@ -61,7 +61,7 @@ pub fn select_best_quality_idx(links: [Link], now_ms: u64) -> Option<u64> {
     let all_equal = true
     for i in 0..links.len() {
         let l = links[i]
-        if !l.is_eligible_for_priority_override(now_ms) || in_flight_cap_exceeded(l) { continue }
+        if !l.is_eligible_for_priority_override(now_ms) || l.is_over_in_flight_cap() { continue }
         let quality = l.quality_cache.multiplier
         if eligible > 0 && quality != best_quality { all_equal = false }
         if eligible == 0 || quality > best_quality {
@@ -71,6 +71,27 @@ pub fn select_best_quality_idx(links: [Link], now_ms: u64) -> Option<u64> {
         eligible += 1
     }
     if eligible > 1 && all_equal { .None } else { best }
+}
+
+/// The best link for an SRT resend other than `lost_on`, the one that carried the packet the last time,
+/// or `.None` when no other link is usable.
+///
+/// A link that has just died looks as good as before until the stall guard holds it out. This does not
+/// wait for proof that the link is bad, so it also covers one that passes keepalives and drops data. A
+/// link over its in-flight cap still qualifies: one more packet costs it less than losing the same packet
+/// again.
+pub fn select_resend_idx(links: [Link], lost_on: u64, now_ms: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score = 0.0
+    for i in 0..links.len() {
+        if i == lost_on || !links[i].is_eligible_for_priority_override(now_ms) { continue }
+        let score = links[i].effective_base_score(now_ms)
+        if best is .None || score >= best_score {
+            best = .Some(i)
+            best_score = score
+        }
+    }
+    best
 }
 
 /// `select_best_quality_idx`, but only while selection scores quality.

@@ -6,9 +6,9 @@ namespace srtla_send
 
 priv const BYTE_ORDER_MARK: str = "\u{feff}"
 
-priv const CONFIG_KEYS: [str; 7] = [
+priv const CONFIG_KEYS: [str; 8] = [
     "mode", "no_quality", "no_stall_deselect", "stall_min_in_flight", "stall_ack_stale_ms", "conn_timeout_ms"
-    "listen_addr"
+    "no_rehome", "listen_addr"
 ]
 
 /// What is wrong with a config file, showing the line it is on.
@@ -59,6 +59,7 @@ priv fn set_tuning(
             }
             "stall_ack_stale_ms" => t.stall_ack_stale_ms = .Some(millis_setting(v)?)
             "conn_timeout_ms" => t.conn_timeout_ms = .Some(millis_setting(v)?)
+            "no_rehome" => t.no_rehome = .Some(bool_setting(v)?)
             "listen_addr" => t.listen_addr = .Some(address_setting(v)?)
             _ => {
                 let known = std.text.join([k.clone() for k in CONFIG_KEYS], "`, `")

@@ -127,11 +127,21 @@ test "a stalled link is held out only while another can carry" {
         assert l.refresh_stall_state(100_100, Settings { conn_timeout_ms: 9_000, negotiated_latency_ms: 700 })
         assert l.conn_timeout_ms == 9_000 && l.delay_budget_ms == 700
         assert !l.refresh_stall_state(101_000, Settings {})
-        l.apply_stall_gate_decision(false)
+        l.apply_stall_gate_decision(false, false)
         assert !l.stall_gated
-        l.apply_stall_gate_decision(true)
+        // Another link that is only pulled for a moment is enough to keep a latched one out.
+        l.apply_stall_gate_decision(false, true)
         assert l.stall_gated && !l.is_eligible_for_priority_override(101_000)
     }
+}
+
+test "a pull ends when no healthy link is left" {
+    let l = test_link(1_000)
+    l.silence_pulled = true
+    l.apply_stall_gate_decision(true, true)
+    assert l.stall_gated
+    l.apply_stall_gate_decision(false, true)
+    assert !l.stall_gated
 }
 
 test "switching the guard off clears it and leaves other ramps" {

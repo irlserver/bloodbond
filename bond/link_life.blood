@@ -18,7 +18,7 @@ pub fn Link.keepalive_packet(mut l: Link, now_ms: u64) -> Vec<u8> {
         conn_id: l.conn_id.to_u32()
         window: l.window
         in_flight: l.in_flight_packets
-        rtt_ms: l.rtt.kalman_rtt.value.to_u32()
+        rtt_ms: l.get_smooth_rtt_ms().to_u32()
         nak_count: l.congestion.nak_count.cast_unsigned()
         bytes_per_sec: (l.bitrate.current_bitrate_bps / 8.0).to_u32()
     }
@@ -66,7 +66,9 @@ pub fn Link.perform_window_recovery(mut l: Link, now_ms: u64) needs { std.Log } 
 /// otherwise never have the unbroken proof it needs to rejoin.
 pub fn Link.handle_keepalive_echo(mut l: Link, packet: [u8], now_ms: u64) needs { std.Log } {
     if l.rtt.handle_keepalive_response(packet, l.label, now_ms) is .Some(_) { l.record_rtt_probe() }
-    if keepalive_echo_proves_delivery(packet, now_ms) { l.note_delivery_proof(now_ms) }
+    if !keepalive_echo_proves_delivery(packet, now_ms) { return }
+    l.note_delivery_proof(now_ms)
+    if wire.keepalive_timestamp(packet) is .Some(sent_ms) { l.delivery.on_keepalive_echo(sent_ms) }
 }
 
 /// Counts a round-trip sample toward the end of warming.
@@ -137,33 +139,28 @@ pub fn Link.try_begin_reconnect(mut l: Link, now_ms: u64) -> bool needs { std.Lo
     true
 }
 
-/// Whether to send the registration again on the current socket on this tick, between two slow
-/// rebuilds. Records it if so.
-pub fn Link.try_begin_probe(mut l: Link, now_ms: u64) -> bool {
-    l.reconnection.begin_probe(now_ms)
-}
-
-/// Whether a registered link has been silent for so long that its registration should be sent again on
-/// the socket it has, on this tick. Records it if so. See `Reconnection.begin_refresh`.
-pub fn Link.try_begin_refresh(mut l: Link, now_ms: u64) -> bool {
+/// Whether the receiver answers the link: it is registered and has been heard from recently.
+///
+/// A registered link goes unanswered when its path fails, when the receiver loses the group, or when a
+/// NAT gives the link a new outside address. Only a REG2 on the link can tell these apart, and only a
+/// REG2 repairs the last two.
+pub fn Link.is_answered(l: Link, now_ms: u64) -> bool {
     let .Some(heard_ms) = l.last_received else { return false }
-    if !l.connected || l.is_timed_out(now_ms) { return false }
-    l.reconnection.begin_refresh(now_ms, heard_ms, l.get_smooth_rtt_ms())
+    l.connected && now_ms.saturating_sub(heard_ms) < silence_limit_ms(l.get_smooth_rtt_ms())
 }
 
-pub fn Link.reset_startup_grace(mut l: Link, now_ms: u64) { l.reconnection.reset_startup_grace(now_ms) }
-
-/// Builds the REG2 that measures this link for `probe_id`, and restarts the startup grace.
-pub fn Link.probe_reg2_packet(mut l: Link, probe_id: [u8; 256], now_ms: u64) -> Vec<u8> {
-    l.reconnection.reset_startup_grace(now_ms)
-    wire.reg2(probe_id)
+/// Applies the configured timeout and returns whether the link has exceeded it. Selection applies the
+/// setting too, but it does not run while no packets arrive.
+pub fn Link.check_timeout(mut l: Link, conn_timeout_ms: u64, now_ms: u64) -> bool {
+    l.conn_timeout_ms = conn_timeout_ms
+    l.is_timed_out(now_ms)
 }
 
 /// The receiver has confirmed the link with REG3.
 ///
-/// On a link that is registered already this answers `try_begin_refresh`, and only shows that the
-/// receiver knows the link again. What is in flight, the window and the losses still describe the
-/// same path, so they stay.
+/// A link that is registered already gets one when it sent its registration again in place, see
+/// `is_answered`. That only shows that the receiver knows the link again. What is in flight, the window and
+/// the losses still describe the same path, so they stay.
 pub fn Link.on_registered(mut l: Link, now_ms: u64) needs { std.Log } {
     if l.connected {
         if std.Log.enabled(.Debug, LINK_LOG) {
@@ -178,11 +175,9 @@ pub fn Link.on_registered(mut l: Link, now_ms: u64) needs { std.Log } {
     l.reconnection.mark_established(l.label, now_ms)
 }
 
-/// The receiver has refused the link with REG_ERR.
-pub fn Link.on_registration_error(mut l: Link) {
-    l.connected = false
-    l.last_received = .None
-}
+/// The receiver has refused the link with REG_ERR. It may refuse the address, so the link needs a new
+/// socket.
+pub fn Link.on_registration_error(mut l: Link) { l.mark_for_recovery() }
 
 /// Records that something other than a registration packet arrived.
 ///
@@ -217,6 +212,7 @@ pub fn Link.clear_pre_registration_state(mut l: Link, now_ms: u64) needs { std.L
         )
     }
     l.reset_srt_session()
+    l.delivery = Delivery.new()
     l.unproven_sends = 0
     l.first_unproven_send_ms = 0
     l.congestion = Congestion {}
@@ -231,6 +227,7 @@ pub fn Link.clear_pre_registration_state(mut l: Link, now_ms: u64) needs { std.L
 /// longer dwell nor a ramp is owed. The counters of events are totals over its life and stay.
 priv fn Link.reset_core_state(mut l: Link) {
     l.reset_srt_session()
+    l.delivery = Delivery.new()
     l.connected = false
     l.window = WINDOW_START
     l.batch.reset()
@@ -272,5 +269,4 @@ pub fn Link.reset_for_reconnect(mut l: Link, now_ms: u64, epoch: u64) {
     l.congestion = Congestion {}
     l.rtt = Rtt.new()
     l.bitrate = Bitrate.new(now_ms)
-    l.reconnection.on_socket_rebuilt(now_ms)
 }

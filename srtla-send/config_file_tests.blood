@@ -18,11 +18,12 @@ test "every key is read" {
         stall_min_in_flight = 64
         stall_ack_stale_ms = 1500
         conn_timeout_ms = 8_000
+        no_rehome = true
         listen_addr = '::1' # comment
     "
     assert parse_config(text)? == Tuning {
         mode: .Some(.Enhanced), no_quality: .Some(true), no_stall_deselect: .Some(false)
-        stall_min_in_flight: .Some(64), stall_ack_stale_ms: .Some(1500), conn_timeout_ms: .Some(8000)
+        stall_min_in_flight: .Some(64), stall_ack_stale_ms: .Some(1500), conn_timeout_ms: .Some(8000), no_rehome: .Some(true)
         listen_addr: .Some(.V6(std.sys.Ipv6Addr.LOCALHOST))
     }
 }
@@ -35,7 +36,7 @@ test "an unknown key is refused and shown in its line" {
     assert config_problem("no_quality = true\nswitch_hysteresis = 1.2\n") == "TOML parse error at line 2, column 1\n"
         .concat("  |\n2 | switch_hysteresis = 1.2\n  | ^^^^^^^^^^^^^^^^^\n")
         .concat("unknown field `switch_hysteresis`, expected one of `mode`, `no_quality`, `no_stall_deselect`, ")
-        .concat("`stall_min_in_flight`, `stall_ack_stale_ms`, `conn_timeout_ms`, `listen_addr`\n")
+        .concat("`stall_min_in_flight`, `stall_ack_stale_ms`, `conn_timeout_ms`, `no_rehome`, `listen_addr`\n")
     assert config_problem("[bond]\nmode = 'classic'").contains("unknown field `bond`")
 }
 

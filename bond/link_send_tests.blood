@@ -7,15 +7,50 @@ test "sent packets count as in flight and as unproven" {
         let _ = l.queue_data_packet(data, .Some(1), 1_000)
         let _ = l.queue_data_packet(data, .None, 1_001)
         let _ = l.queue_data_packet(data, .Some(2), 1_002)
-        assert l.in_flight_packets == 0 && l.get_score() == 5_000 && l.has_batch_work() && l.needs_flush_timer()
-        let sent = l.take_batch(1_010)
-        assert sent.len() == 3 && l.in_flight_packets == 2 && !l.has_batch_work() && !l.needs_flush_timer()
+        assert l.in_flight_packets == 0 && l.get_score() == 5_000 && l.has_queued_packets() && l.needs_flush_timer()
+        assert l.packets_to_send().len() == 3
+        l.finish_flush(3, 1_010)
+        assert l.in_flight_packets == 2 && !l.has_queued_packets() && !l.needs_flush_timer()
         assert l.unproven_sends == 2 && l.first_unproven_send_ms == 1_000
         assert l.logged_send(2) == Option.Some(.Some(1_002))
-        l.recycle_batch(move sent)
         l.note_delivery_proof(1_020)
         assert l.unproven_sends == 0 && l.first_unproven_send_ms == 0
     }
+}
+
+/// Queues SRT data packets with these sequences.
+fn queue_data(mut l: Link, from: u32, to: u32, now_ms: u64) {
+    for seq in from..to { let _ = l.queue_data_packet(numbered_packet(seq), .Some(seq), now_ms) }
+}
+
+test "what the kernel refuses stays queued and counts as load" {
+    let l = test_link(1_000)
+    queue_data(mut l, 1, 11, 1_000)
+    let score = l.get_score()
+    l.finish_flush(4, 1_010)
+    assert l.in_flight_packets == 4 && l.load_packets() == 10 && l.get_score() == score
+    assert l.packets_on_path() == 10 && l.unproven_sends == 10
+    assert l.packets_to_send().sequence(0) == Option.Some(5)
+}
+
+test "a refused packet that another link delivered is not sent" {
+    provide { std.Log.Null } {
+        let l = test_link(1_000)
+        queue_data(mut l, 1, 11, 1_000)
+        l.finish_flush(4, 1_010)
+        l.handle_srt_ack(7, 1_020, false)
+        assert l.packets_to_send().len() == 3 && l.packets_to_send().sequence(0) == Option.Some(8)
+    }
+}
+
+test "a full queue drops the packet, and the link still owes proof for it" {
+    let l = test_link(1_000)
+    queue_data(mut l, 0, 256, 1_000)
+    assert l.batch.is_full()
+    assert !l.queue_data_packet(numbered_packet(256), .Some(256), 1_000)
+    assert !l.queue_probe_packet(numbered_packet(257), 257, 1_000)
+    assert l.batch.queued_count() == 256 && l.probe_log.is_empty()
+    assert l.unproven_sends == 257 && l.data_packets_queued_total == 256
 }
 
 test "only SRT data counts as queued data" {
@@ -41,7 +76,8 @@ test "a probe outlives the cumulative ACK and is timed by its own" {
         let data: [u8; 100] = [0; 100]
         l.window = 5_000
         let _ = l.queue_probe_packet(data, 30, 1_000)
-        assert l.take_batch(1_000).len() == 1
+        assert l.packets_to_send().len() == 1
+        l.finish_flush(1, 1_000)
         assert l.in_flight_packets == 0 && l.unproven_sends == 0
         l.handle_srt_ack(30, 1_040, false)
         assert l.handle_srtla_ack_specific(30, false, 2_000)
@@ -81,8 +117,8 @@ test "a held-out link gets every hundredth packet, marked as a resend" {
         l.quality_excluded = true
         for _ in 0..99u64 { assert l.maybe_queue_probe_packet(data, 7, 1_000) is .None }
         assert l.maybe_queue_probe_packet(data, 7, 1_000) == Option.Some(false)
-        let sent = l.take_batch(1_000)
-        assert sent.len() == 1 && wire.is_retransmit(sent.packet(0)) && sent.sequence(0) is .None
+        assert l.packets_to_send().len() == 1 && l.packets_to_send().sequence(0) is .None
+        assert wire.is_retransmit(l.packets_to_send().packet(0))
         l.connected = false
         for _ in 0..100u64 { assert l.maybe_queue_probe_packet(data, 7, 1_000) is .None }
     }
