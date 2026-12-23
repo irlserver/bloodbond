@@ -21,7 +21,7 @@ It needs glibc 2.27 or newer, which includes Ubuntu 18.04 and Debian 10. It take
 
 ## Build
 
-You need the Blood toolchain, version 0.0.20, and a C compiler for linking.
+You need the Blood toolchain, version 0.0.21, and a C compiler for linking.
 
 ```bash
 blood pkg fetch
