@@ -325,6 +325,16 @@ def startup(binary):
         assert taken.stderr.startswith("Error: srtla_send failed\n\nCaused by:\n    0: bind local SRT UDP listener\n    1: Address already in use"), taken.stderr
         missing = run(free_port(), "127.0.0.1", 9, b.ips + ".missing")
         assert missing.returncode == 1 and "0: read IPs file\n    1: No such file or directory (os error 2)" in missing.stderr, missing.stderr
+        # Whoever starts the sender may send a SIGHUP as soon as the port is open.
+        with subprocess.Popen([binary, str(free_port()), "127.0.0.1", "9", b.ips], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, env={**os.environ, "RUST_LOG": "info"}) as early:
+            stuck = threading.Timer(5, early.kill)
+            stuck.start()
+            for wanted, then in (("listening for SRT on", signal.SIGHUP), ("connection changes applied successfully", signal.SIGTERM)):
+                assert any(wanted in line for line in early.stdout), f"never logged {wanted!r}"
+                early.send_signal(then)
+            assert early.wait() == 0, "a SIGHUP during startup must reload the list"
+            stuck.cancel()
         b.sender.send_signal(signal.SIGINT)
         assert b.sender.wait(2) == 0, "SIGINT must exit 0, promptly"
         assert "received SIGINT - shutting down" in b.logs()

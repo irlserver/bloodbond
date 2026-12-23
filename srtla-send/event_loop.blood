@@ -78,6 +78,18 @@ priv fn Sender.open(
     startup: Startup, move side: SideChannels, mut poller: std.sys.Poller, clock: Monotonic,
 ) -> Sender needs { SenderIo } fails { StartupFailure } {
     errdefer side.close(mut poller)
+    // A SIGHUP kills a process that does not watch for it, and whoever started this one may send it as soon
+    // as the port is open.
+    let signals = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
+        std.sys.IoError { kind, path } => fail failed_to("watch signals", io_error_text(std.sys.IoError { kind, path }))
+    }
+    errdefer { std.sys.Signals.close(move signals) ?? () }
+    try {
+        let .Some(fd) = std.sys.Signals.poll_fd(signals) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        std.sys.Poll.register_fd(mut poller, fd, Source.Signal.token(), std.sys.Interest.of(.Readable))?
+    } catch {
+        std.sys.IoError { kind, path } => fail failed_to("watch signals", io_error_text(std.sys.IoError { kind, path }))
+    }
     // The encoder's port opens before anything slow: an encoder is often started at the same moment
     // and does not retry, while finding the receiver can take seconds. It also keeps an uplink from
     // being given this port by chance.
@@ -96,16 +108,6 @@ priv fn Sender.open(
 
     let lookups = try { Lookups.open(mut poller)? } catch { why => fail failed_to("open the resolver", why.text()) }
     errdefer lookups.close(mut poller)
-    let signals = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
-        std.sys.IoError { kind, path } => fail failed_to("watch signals", io_error_text(std.sys.IoError { kind, path }))
-    }
-    errdefer { std.sys.Signals.close(move signals) ?? () }
-    try {
-        let .Some(fd) = std.sys.Signals.poll_fd(signals) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
-        std.sys.Poll.register_fd(mut poller, fd, Source.Signal.token(), std.sys.Interest.of(.Readable))?
-    } catch {
-        std.sys.IoError { kind, path } => fail failed_to("watch signals", io_error_text(std.sys.IoError { kind, path }))
-    }
     let uplinks = Uplinks.new(startup.receiver_host, startup.receiver_port, random_id())
     let now_ms = clock.now_ms()
     lookups.start(startup.receiver_host, startup.receiver_port, .Startup, now_ms)
