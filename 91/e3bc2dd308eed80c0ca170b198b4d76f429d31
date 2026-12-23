@@ -1,0 +1,19 @@
+RELEASING.md
+  s_965dc1215521f2::t_1771e01d175d37 5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "91e3bc2dd308eed80c0ca170b198b4d76f429d31",
+  "prompts": {},
+  "sessions": {
+    "s_965dc1215521f2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_965dc1215521f2",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
