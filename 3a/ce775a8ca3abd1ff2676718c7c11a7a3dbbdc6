@@ -1,0 +1,19 @@
+README.md
+  s_0d23eac26237ef::t_c13f0424369421 59,61,72,91-92
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3ace775a8ca3abd1ff2676718c7c11a7a3dbbdc6",
+  "prompts": {},
+  "sessions": {
+    "s_0d23eac26237ef": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_0d23eac26237ef",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
