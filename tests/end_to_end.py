@@ -8,6 +8,7 @@ The receiver speaks the wire protocol of srtla_rec: REG1/REG2/REG3, keepalive ec
 for every ten data packets, on the link they arrived on.
 """
 import collections
+import itertools
 import json
 import os
 import random
@@ -30,10 +31,19 @@ KEEPALIVE, SRTLA_ACK = 0x9000, 0x9100
 STDIO_BUFFER = 8192
 
 
+# Below the range the system hands out by itself, or another scenario's uplink could take a port before
+# its owner opens it. Each run starts at its own hundred, so that several can run at once.
+PORTS = itertools.count(20_000 + os.getpid() % 100 * 100)
+
+
 def free_port(kind=socket.SOCK_DGRAM):
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    for port in PORTS:
+        with socket.socket(socket.AF_INET, kind) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
 
 
 class Receiver(threading.Thread):

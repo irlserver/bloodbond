@@ -67,6 +67,11 @@ fn BondBench.kill(mut b: BondBench, now_ms: u64) {
     b.uplinks.registration.has_connected = true
 }
 
+/// Has the receiver answer, without registering anything.
+fn BondBench.receiver_answers(mut b: BondBench) needs { std.Log } {
+    let _ = b.uplinks.registration.process_registration_packet(b.uplinks.links[0].conn_id, b"\x92\x11", T0)
+}
+
 fn BondBench.tick(mut b: BondBench, mut gate: RehomeGate, mut outage: Option<u64>, now_ms: u64) needs { UplinkIo } {
     b.uplinks.housekeeping(mut b.poller, mut b.lookups, mut gate, mut outage, bond.Settings {}, now_ms)
 }

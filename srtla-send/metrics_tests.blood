@@ -51,7 +51,7 @@ test "the text has one sample per link and metric, in a fixed order" {
         # HELP srtla_send_link_silence_pulls cumulative fast silence-pull engagements
         # TYPE srtla_send_link_silence_pulls counter
         srtla_send_link_silence_pulls{ip="127.0.0.1"} 0
-        # HELP srtla_send_link_weight operator link weight from the ips file, normalised so the lowest link is 1 (classic mode only)
+        # HELP srtla_send_link_weight operator link weight from the ips file, normalised so the lowest link is 1
         # TYPE srtla_send_link_weight gauge
         srtla_send_link_weight{ip="127.0.0.1"} 1
         # HELP srtla_send_active_links links currently connected and live

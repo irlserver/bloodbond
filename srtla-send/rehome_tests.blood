@@ -10,15 +10,47 @@ test "the receiver has moved only when every address in use is gone from a real 
     assert !receiver_moved([], [elsewhere(1)])
 }
 
-test "lookups are limited to one a minute, one at a time, and to none when turned off" {
-    let gate = RehomeGate.new(true)
-    assert gate.claim(11_000, 1_000)
-    assert !gate.claim(11_000, 1_000 + REHOME_MIN_INTERVAL_MS)
-    gate.asking = .None
-    assert !gate.claim(11_000, 1_000 + REHOME_MIN_INTERVAL_MS - 1)
-    assert gate.claim(11_000, 1_000 + REHOME_MIN_INTERVAL_MS)
+test "lookups are limited to one at a time, by whether the receiver ever answered, and to none when turned off" {
+    for (answered, interval_ms) in [(true, REHOME_MIN_INTERVAL_MS), (false, UNANSWERED_INTERVAL_MS)] {
+        let gate = RehomeGate.new(true)
+        assert gate.claim(11_000, answered, 1_000)
+        assert !gate.claim(11_000, answered, 1_000 + interval_ms)
+        gate.asking = .None
+        assert !gate.claim(11_000, answered, 1_000 + interval_ms - 1)
+        assert gate.claim(11_000, answered, 1_000 + interval_ms)
+    }
     let off = RehomeGate.new(false)
-    assert !off.claim(11_000, 1_000)
+    assert !off.claim(11_000, false, 1_000)
+}
+
+test "the next addresses go round within each family" {
+    let v6 = std.sys.SocketAddr.localhost_v6(6_000)
+    let list = [elsewhere(1), v6, elsewhere(1), elsewhere(2), elsewhere(3)]
+    for (from, to) in [(1u8, 2u8), (2, 3), (3, 1), (9, 1)] {
+        assert next_addresses([elsewhere(from)], list) == .Some([elsewhere(to)])
+    }
+    // A family with one address keeps it.
+    assert next_addresses([v6, elsewhere(2)], list) == .Some([v6, elsewhere(3)])
+    assert next_addresses([elsewhere(1)], [elsewhere(1), v6]) is .None
+    assert next_addresses([elsewhere(1)], []) is .None
+}
+
+test "an address that never answers gives way to the next, until one answers" {
+    provide { BenchIo } {
+        let b = BondBench.open(2)?
+        defer b.close()
+        let gate = RehomeGate.new(true)
+        let list = [elsewhere(1), elsewhere(2)]
+        for now_at in [elsewhere(1), elsewhere(2), elsewhere(1)] {
+            assert b.uplinks.rehome(mut b.poller, mut gate, list, T0)
+            assert b.uplinks.pinned_remotes() == [now_at]
+        }
+        assert logged(NetLogLines.take_net_lines(), "127.0.0.1 has never answered at 127.0.0.2:5000 and every")
+        // From now on an outage does not move the bond.
+        b.receiver_answers()
+        assert !b.uplinks.rehome(mut b.poller, mut gate, list, T0)
+        assert b.uplinks.pinned_remotes() == [elsewhere(1)]
+    }
 }
 
 test "a living bond never asks, whatever the receiver's name says" {
@@ -84,7 +116,7 @@ test "a move takes every link along, clears the bond and registers every link ag
         b.uplinks.registration.srtla_id = [9u8; 256]
         b.kill(T0)
         let outage: Option<u64> = .Some(T0)
-        assert gate.claim(11_000, T0 + 11_000)
+        assert gate.claim(11_000, true, T0 + 11_000)
         let _ = NetLogLines.take_net_lines()
         b.uplinks.finish_rehome(mut b.poller, mut gate, mut outage, [elsewhere(9)], T0 + 11_000)
         assert b.uplinks.pinned_remotes() == [elsewhere(9)] && b.uplinks.links.len() == 2
@@ -98,7 +130,7 @@ test "a move takes every link along, clears the bond and registers every link ag
         for l in b.uplinks.links { assert !l.connected && l.in_flight_packets == 0 }
         for i in 0..2u64 { assert b.takes_reg3(i) }
         assert logged(NetLogLines.take_net_lines(), "re-homing the whole bond: 127.0.0.1 no longer resolves to")
-        assert !gate.claim(11_000, T0 + 23_000)
+        assert !gate.claim(11_000, true, T0 + 23_000)
     }
 }
 
@@ -106,12 +138,13 @@ test "a failed, empty or unchanged answer leaves the bond and reports it dead" {
     provide { BenchIo } {
         let b = BondBench.open(2)?
         defer b.close()
+        b.receiver_answers()
         b.kill(T0)
         let before = b.uplinks.pinned_remotes()
         let (unchanged, empty): (Vec<std.sys.SocketAddr>, Vec<std.sys.SocketAddr>) = ([elsewhere(7), before[0]], [])
         for fresh in [move unchanged, move empty] {
             let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(true), .Some(T0))
-            assert gate.claim(11_000, T0 + 11_000)
+            assert gate.claim(11_000, true, T0 + 11_000)
             let _ = NetLogLines.take_net_lines()
             b.uplinks.finish_rehome(mut b.poller, mut gate, mut outage, fresh, T0 + 11_000)
             assert b.uplinks.pinned_remotes() == before && gate.moves == 0 && !gate.is_asking()
@@ -126,7 +159,7 @@ test "a bond that came back while the lookup was out stays put" {
         let b = BondBench.open(2)?
         defer b.close()
         let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(true), .Some(T0))
-        assert gate.claim(11_000, T0 + 11_000)
+        assert gate.claim(11_000, true, T0 + 11_000)
         b.keep_alive(T0 + 11_500)
         let before = b.uplinks.pinned_remotes()
         b.uplinks.finish_rehome(mut b.poller, mut gate, mut outage, [elsewhere(9)], T0 + 11_600)
