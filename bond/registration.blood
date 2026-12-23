@@ -105,7 +105,7 @@ pub fn Registration.build_reg1_for(mut r: Registration, conn_id: u64, now_ms: u6
     packet
 }
 
-/// The REG2 that registers this link again after it was reset.
+/// The REG2 that registers this link again, after it was reset or when it has gone silent.
 pub fn Registration.build_reg2(mut r: Registration, conn_id: u64) -> Vec<u8> needs { std.Log } {
     let packet = wire.reg2(r.srtla_id)
     if registration_debugs() { registration_log(.Debug, "queueing REG2 for uplink ${conn_hex(conn_id)}") }

@@ -140,9 +140,15 @@ pub fn Link.try_begin_reconnect(mut l: Link, now_ms: u64) -> bool needs { std.Lo
 /// Whether to send the registration again on the current socket on this tick, between two slow
 /// rebuilds. Records it if so.
 pub fn Link.try_begin_probe(mut l: Link, now_ms: u64) -> bool {
-    if !l.reconnection.should_probe(now_ms) { return false }
-    l.reconnection.record_probe(now_ms)
-    true
+    l.reconnection.begin_probe(now_ms)
+}
+
+/// Whether a registered link has been silent for so long that its registration should be sent again on
+/// the socket it has, on this tick. Records it if so. See `Reconnection.begin_refresh`.
+pub fn Link.try_begin_refresh(mut l: Link, now_ms: u64) -> bool {
+    let .Some(heard_ms) = l.last_received else { return false }
+    if !l.connected || l.is_timed_out(now_ms) { return false }
+    l.reconnection.begin_refresh(now_ms, heard_ms, l.get_smooth_rtt_ms())
 }
 
 pub fn Link.reset_startup_grace(mut l: Link, now_ms: u64) { l.reconnection.reset_startup_grace(now_ms) }
@@ -154,7 +160,18 @@ pub fn Link.probe_reg2_packet(mut l: Link, probe_id: [u8; 256], now_ms: u64) -> 
 }
 
 /// The receiver has confirmed the link with REG3.
+///
+/// On a link that is registered already this answers `try_begin_refresh`, and only shows that the
+/// receiver knows the link again. What is in flight, the window and the losses still describe the
+/// same path, so they stay.
 pub fn Link.on_registered(mut l: Link, now_ms: u64) needs { std.Log } {
+    if l.connected {
+        if std.Log.enabled(.Debug, LINK_LOG) {
+            std.Log.log(.Debug, LINK_LOG, "${l.label}: registration refreshed in place")
+        }
+        l.last_received = .Some(now_ms)
+        return
+    }
     l.clear_pre_registration_state(now_ms)
     l.connected = true
     l.last_received = .Some(now_ms)

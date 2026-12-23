@@ -253,6 +253,10 @@ fn run(seed: u64, secs: u64, trace_from: u64) {
                     }
                     continue;
                 }
+                if s.conns[i].try_begin_refresh(now) {
+                    if up { s.at(now + rtt, Ev::Reg3 { link: i }) }
+                    println!("  refresh {i}");
+                }
                 if let Some(k) = s.conns[i].housekeeping_tick(classic, now) {
                     if up { s.at(now + rtt, Ev::Echo { link: i, data: k.to_vec() }) }
                     println!("  keepalive {i} {}", k.iter().skip(10).map(|b| format!("{b:02x}")).collect::<String>());

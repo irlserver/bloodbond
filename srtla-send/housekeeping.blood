@@ -105,6 +105,7 @@ priv fn Uplinks.tend_link(
         }
         return
     }
+    u.refresh_silent_link(i, now_ms)
     if u.links[i].housekeeping_tick(classic, now_ms) is .Some(keepalive) {
         u.send_quietly(u.links[i].conn_id, keepalive, now_ms)
     }
@@ -163,6 +164,19 @@ priv fn Uplinks.probe_dead_link(mut u: Uplinks, i: u64, now_ms: u64) needs { Upl
     housekeeping_log(.Debug, "${u.links[i].label} still timed out; probing with a registration")
     try { u.sockets[i].send(packet, now_ms)? } catch {
         e => housekeeping_log(.Debug, "Failed to probe ${u.links[i].label}: ${e.debug_text()}")
+    }
+}
+
+/// Names a silent link to the receiver again, in case a NAT has given it a new outside address. Goes
+/// out before the keepalive, so that the echo proves the link right away.
+///
+/// Not while a REG1 is unanswered: its answer changes the id of the bond.
+priv fn Uplinks.refresh_silent_link(mut u: Uplinks, i: u64, now_ms: u64) needs { UplinkIo } {
+    if u.registration.pending_reg2_conn() is .Some || !u.links[i].try_begin_refresh(now_ms) { return }
+    housekeeping_log(.Debug, "${u.links[i].label} is silent; re-sending its registration")
+    let packet = u.registration.build_reg2(u.links[i].conn_id)
+    try { u.sockets[i].send(packet, now_ms)? } catch {
+        e => housekeeping_log(.Debug, "Failed to refresh ${u.links[i].label}: ${e.debug_text()}")
     }
 }
 

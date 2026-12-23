@@ -5,6 +5,11 @@
 /// before that. Every attempt rebuilds the socket and loses any answer still in flight, so a link
 /// that stays down then gets 5 s per attempt, enough for a modem with a round trip of seconds. There
 /// is no longer wait than that: a link that returns after minutes must not wait minutes more.
+///
+/// A registered link that goes silent first sends its registration again on the socket it has. A
+/// carrier NAT can give a working link a new outside address, and the receiver drops everything from
+/// an address it does not know until a REG2 names it. When that hits every link at once, waiting for
+/// the timeout loses the SRT session.
 namespace bond
 
 /// How long a link that has never registered may stay silent without counting as timed out.
@@ -16,6 +21,12 @@ priv const SLOW_RETRY_DELAY_MS: u64 = 5_000
 /// Between slow rebuilds the registration is sent again on the socket there is, so a link that comes
 /// back is noticed within a second and a late answer still finds its socket.
 priv const REGISTRATION_PROBE_DELAY_MS: u64 = 1_000
+/// Shortest silence before a registered link sends its registration again: a keepalive echo is due
+/// every second, plus half a second of jitter.
+priv const REFRESH_SILENCE_MS: u64 = 1_500
+/// How long a slow link gets for that echo: the second between keepalives and this many round trips.
+priv const KEEPALIVE_PERIOD_MS: u64 = 1_000
+priv const REFRESH_SILENCE_RTT_MULT: u64 = 2
 /// Half a housekeeping tick. Attempts are stamped when their tick runs, so without slack a tick that
 /// ran a few milliseconds late would push the next attempt back a whole tick.
 priv const TICK_SLACK_MS: u64 = 500
@@ -32,7 +43,7 @@ pub struct Reconnection {
     pub connection_established_ms: u64 = 0
     pub startup_grace_deadline_ms: u64 = 0
     /// When a registration was last sent without rebuilding the socket.
-    pub last_probe_ms: u64 = 0
+    priv last_probe_ms: u64 = 0
 }
 
 /// Whether `delay_ms` has passed since `since_ms`, give or take half a tick.
@@ -87,14 +98,29 @@ pub fn Reconnection.should_attempt_reconnect(r: Reconnection, now_ms: u64) -> bo
     tick_due(now_ms, r.last_reconnect_attempt_ms, delay_ms)
 }
 
-/// Whether a link that is between slow rebuilds should send its registration again now.
-pub fn Reconnection.should_probe(r: Reconnection, now_ms: u64) -> bool {
+/// Whether a link that is between slow rebuilds should send its registration again now. Records it
+/// if so.
+pub fn Reconnection.begin_probe(mut r: Reconnection, now_ms: u64) -> bool {
     if !r.is_established() || r.reconnect_failure_count < FAST_RETRY_ATTEMPTS { return false }
-    let last_ms = std.num.max(r.last_reconnect_attempt_ms, r.last_probe_ms)
-    tick_due(now_ms, last_ms, REGISTRATION_PROBE_DELAY_MS)
+    r.begin_resend(now_ms, r.last_reconnect_attempt_ms)
 }
 
-pub fn Reconnection.record_probe(mut r: Reconnection, now_ms: u64) { r.last_probe_ms = now_ms }
+/// Whether a registered link that last heard from the receiver at `heard_ms` should send its
+/// registration again now. Records it if so. The caller checks that the link is registered and not
+/// timed out.
+pub fn Reconnection.begin_refresh(mut r: Reconnection, now_ms: u64, heard_ms: u64, smooth_rtt_ms: f64) -> bool {
+    let echo_ms = smooth_rtt_ms.to_u64().saturating_mul(REFRESH_SILENCE_RTT_MULT).saturating_add(KEEPALIVE_PERIOD_MS)
+    if now_ms.saturating_sub(heard_ms) < std.num.max(REFRESH_SILENCE_MS, echo_ms) { return false }
+    r.begin_resend(now_ms, 0)
+}
+
+/// Takes this tick for a registration without a rebuild, unless the last one, or `since_ms`, is less
+/// than a second ago.
+priv fn Reconnection.begin_resend(mut r: Reconnection, now_ms: u64, since_ms: u64) -> bool {
+    if !tick_due(now_ms, std.num.max(r.last_probe_ms, since_ms), REGISTRATION_PROBE_DELAY_MS) { return false }
+    r.last_probe_ms = now_ms
+    true
+}
 
 /// Records a rebuild. Attempts before the first registration are not counted, so they stay fast.
 pub fn Reconnection.record_attempt(mut r: Reconnection, label: str, now_ms: u64) needs { std.Log } {

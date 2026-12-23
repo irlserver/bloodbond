@@ -99,6 +99,10 @@ priv fn housekeeping(mut s: Sim, mut epoch: u64, now: u64) needs { std.Log, std.
             }
             continue
         }
+        if s.links[i].try_begin_refresh(now) {
+            if up { s.at(now + rtt, .Reg3 { link: i }) }
+            std.sys.Stdio.write_out("  refresh $i\n")?
+        }
         if s.links[i].housekeeping_tick(s.settings.mode.is_classic(), now) is .Some(keepalive) {
             std.sys.Stdio.write_out("  keepalive $i ${hex_text(keepalive[10..])}\n")?
             if up { s.at(now + rtt, .Echo { link: i, data: keepalive }) }

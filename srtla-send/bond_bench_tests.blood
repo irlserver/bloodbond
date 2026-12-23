@@ -63,7 +63,6 @@ fn BondBench.kill(mut b: BondBench, now_ms: u64) {
     for i in 0..b.uplinks.links.len() {
         b.uplinks.recover(i)
         b.uplinks.links[i].reconnection.last_reconnect_attempt_ms = now_ms + 10 * GLOBAL_TIMEOUT_MS
-        b.uplinks.links[i].reconnection.last_probe_ms = now_ms + 10 * GLOBAL_TIMEOUT_MS
     }
     b.uplinks.registration.has_connected = true
 }

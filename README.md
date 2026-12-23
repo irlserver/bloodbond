@@ -69,7 +69,7 @@ Send SIGHUP to read the list again without interrupting the stream. A list with 
 | `--no-stall-deselect` | Keep using links that show no sign of delivering. |
 | `--stall-min-in-flight <N>` | Backlog that makes a link a stall candidate. Default 32 packets. |
 | `--stall-ack-stale-ms <MS>` | Longest a link may go without proof of delivery. Default 3000. |
-| `--conn-timeout-ms <MS>` | Silence after which a link is rebuilt. Default 5000, between 1000 and 60000. |
+| `--conn-timeout-ms <MS>` | Silence after which a link is rebuilt. Default 5000, between 1000 and 60000. Before that, a link that has been silent for about 1.5 s registers again on the same socket every second, in case a carrier NAT gave it a new address. |
 | `--no-rehome` | Never follow the receiver's host name to a new address. |
 | `--listen-addr <IP>` | Address the encoder's port listens on. Default `::`, which is every interface. |
 | `--control-socket <PATH>` | Unix socket for [remote control](docs/CONTROL_PROTOCOL.md). |

@@ -53,6 +53,25 @@ test "a timed-out link gets a new socket, registers on it and asks whether the r
     }
 }
 
+test "a silent link registers again on the socket it has, unless a REG1 is unanswered" {
+    provide { BenchIo } {
+        let b = BondBench.open(1)?
+        defer b.close()
+        let (gate, outage): (RehomeGate, Option<u64>) = (RehomeGate.new(false), .None)
+        b.keep_alive(T0)
+        let generation = b.uplinks.sockets[0].generation
+        b.tick(mut gate, mut outage, T0 + 1_000)
+        assert !b.arrived()? .any({ p => wire.is_reg2(p) })
+        b.tick(mut gate, mut outage, T0 + 2_000)
+        let packets = b.arrived()?
+        assert packets.len() == 2 && wire.is_reg2(packets[0]) && !wire.is_reg2(packets[1])
+        let _ = b.uplinks.registration.build_reg1_for(b.uplinks.links[0].conn_id, T0 + 2_500)
+        b.tick(mut gate, mut outage, T0 + 3_000)
+        assert !b.arrived()? .any({ p => wire.is_reg2(p) })
+        assert b.uplinks.sockets[0].generation == generation
+    }
+}
+
 test "drift is reported once a minute for the whole bond and never moves a link" {
     provide { BenchIo } {
         let b = BondBench.open(2)?
