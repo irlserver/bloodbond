@@ -1,0 +1,167 @@
+UPSTREAM
+  s_f0342fe22f5b86::t_cad5ed3e1c846a 1
+bond/batch.blood
+  s_f0342fe22f5b86::t_629931e8f288a7 10-13,41,47,50,54-56,61,65-71,73-75,79-81,86-90,92-95,98-99,118-129,131,134-147,153
+bond/batch_tests.blood
+  s_f0342fe22f5b86::t_12118a7d0c0715 32-38,40-59,62-71,74-84,87-98,100,102,106-111
+bond/dead_link_sim_tests.blood
+  s_f0342fe22f5b86::t_3b098b4d684781 26,36-37,68-69,82-83,85-92,135-137,178,183,187,190-195,200-204,206,211-212,220,235,300-304,316,323-325,331
+bond/dead_link_tests.blood
+  s_f0342fe22f5b86::t_25e1faa55b38ab 5,21-30,38,60,62,64-71,73,76-77,96-97,103,108,111,200,202,206,213-214,219-221,224-228,272-376
+bond/delivery.blood
+  s_f0342fe22f5b86::t_e3a64d663005cc 1,3-5,8-12,15-23,26-31,34,36-44,47-49,52-57,60-62,64-65,67-73,77-83
+bond/delivery_tests.blood
+  s_f0342fe22f5b86::t_52c8624e118d8a 3-9,12-16,18-21,23,26-29,31-39,42-51,53-59,62-65
+bond/enhanced.blood
+  s_f0342fe22f5b86::t_899c7faaecb0e6 12-14,28-31,40,43-46,53-58,60,87-88,90,168-169,171-172
+bond/enhanced_tests.blood
+  s_f0342fe22f5b86::t_78d11c566fbdd7 159,162,164-165,168-172,177-189,209-215,218-223,226-229,232,234-238
+bond/feedback.blood
+  s_f0342fe22f5b86::t_0f4efe18167010 62
+bond/inbound.blood
+  s_f0342fe22f5b86::t_9cf953c09b9a0f 23-27,30
+bond/inbound_tests.blood
+  s_f0342fe22f5b86::t_e6c34bac52adc2 56-80
+bond/incoming.blood
+  s_f0342fe22f5b86::t_b17326418e6c67 13-16
+bond/link.blood
+  s_f0342fe22f5b86::t_6e82f2a0763b54 70,134,171,191-192
+bond/link_ack.blood
+  s_f0342fe22f5b86::t_7f5e52aa6bebb1 65-67,73-75,188,194-196,198
+bond/link_ack_tests.blood
+  s_f0342fe22f5b86::t_68d003d3dbeceb 132,307-308,317,319
+bond/link_cc.blood
+  s_f0342fe22f5b86::t_bddda3d57931db 1,4-6
+bond/link_life.blood
+  s_f0342fe22f5b86::t_c56f8dcca10d9b 21,69-71,142-147,149,152-156,161-163,178-180,215,230
+bond/link_life_tests.blood
+  s_f0342fe22f5b86::t_a4c5ad442eedd6 146,167,188,198,207,209,213-215,217,220-240
+bond/link_send.blood
+  s_f0342fe22f5b86::t_db8efe034b1977 4-9,12-16,23,28,48,59,71-72,74-78,81-98
+bond/link_send_tests.blood
+  s_f0342fe22f5b86::t_164fb4048b854a 10-13,21-55,79-80,120-121
+bond/link_stall.blood
+  s_f0342fe22f5b86::t_301bbe45290fe2 32,66,85-87,90-93,133,138,173,179,192-193,206,209-210,212-213
+bond/link_stall_tests.blood
+  s_f0342fe22f5b86::t_b2afbd0dddcedc 130,132-133,138-146
+bond/link_tests.blood
+  s_f0342fe22f5b86::t_fa738b34d64e1e 25,87
+bond/link_weight.blood
+  s_f0342fe22f5b86::t_ddb2f6228aae44 11-21,53-84,88,99,102
+bond/link_weight_tests.blood
+  s_f0342fe22f5b86::t_fe9aad931422b3 63,69-71,75-87
+bond/priority.blood
+  s_f0342fe22f5b86::t_975ba94c737130 64,76-96
+bond/priority_tests.blood
+  s_f0342fe22f5b86::t_fb279836b04cc6 75-76,79-89
+bond/quality_tests.blood
+  s_f0342fe22f5b86::t_d3d64a06166d30 43,46,51-53
+bond/reconnection.blood
+  s_f0342fe22f5b86::t_c568e1475d91ee 9-12,21,49-54,80,82-83,86,88,91-92
+bond/reconnection_tests.blood
+  s_f0342fe22f5b86::t_750da762c01ef8 45,47-53,57-59
+bond/registration.blood
+  s_f0342fe22f5b86::t_30951e369cb4b9 1,3-11,21-22,24,26-38,51,53,55-59,61-66,69,76,85-89,92-102,118-136,139-144,147-148,150-154,157,168,174,178,182,188-197,199-202,207-208,213,216-219,222-223,227,230,232,235,239,244,250,253,269-271,280,283-302,306-307
+bond/registration_tests.blood
+  s_f0342fe22f5b86::t_bf970962239166 29-164,167-172,176,179-211,215,218-226,245,247,249-261,269,274-275,277,279,283-284,291,294-295,301,305-306,315,317-318,320,324,326,328-336,344-347,352-353,355,357,372-374,376-378
+bond/routing.blood
+  s_f0342fe22f5b86::t_2c458f98a9085d 21-39
+bond/rtt.blood
+  s_f0342fe22f5b86::t_9f976db9e845c8 113-116,118-120,122-123,129
+bond/rtt_tests.blood
+  s_f0342fe22f5b86::t_fa58e2dabdffd9 98-109
+bond/selection.blood
+  s_f0342fe22f5b86::t_29b875428aaad3 25-27,31,33-35,38
+bond/selection_tests.blood
+  s_f0342fe22f5b86::t_fab83b7c4e095a 93-94,96-97
+bond/settings.blood
+  s_f0342fe22f5b86::t_c13fa58ea19405 35-37
+bond/srtla_ack_credit_tests.blood
+  s_f0342fe22f5b86::t_4c00e94ef03e7a 29
+bond/stall_deselect_tests.blood
+  s_f0342fe22f5b86::t_47acb789ee3ffa 109,111,116,408,410,416-418,423-425,450-451,604,621,629,674-691
+bond/testing.blood
+  s_f0342fe22f5b86::t_daf8f6a3df192c 29-41
+bond/verdicts.blood
+  s_f0342fe22f5b86::t_e2e07666e0c40d 4
+oracle/main.blood
+  s_f0342fe22f5b86::t_464cb555f55d3c 30-32,40-41,94-99,101,103,105,124,156,179
+oracle/network.blood
+  s_f0342fe22f5b86::t_98cc9379101f87 41-43,48-49,69-74,94-95,107
+oracle/rust/src/main.rs
+  s_f0342fe22f5b86::t_b1e1d83d315956 32-36,49-55,76-80,88,122-124,132,187,244,250-251,259-264,266,268,270,294,301
+srtla-send/batch_io.blood
+  s_f0342fe22f5b86::t_cd9ba840d69f62 138-147,151-153,156,171,187
+srtla-send/bond_bench_tests.blood
+  s_f0342fe22f5b86::t_155c7959042cca 71
+srtla-send/cli.blood
+  s_f0342fe22f5b86::t_3d1fb67b0817c3 13,179
+srtla-send/cli_tests.blood
+  s_f0342fe22f5b86::t_7524afe0f6f066 29,39,42
+srtla-send/config_file.blood
+  s_f0342fe22f5b86::t_fe8d600932402d 9,11,62
+srtla-send/config_file_tests.blood
+  s_f0342fe22f5b86::t_22edaa7036934a 21,26,39
+srtla-send/encoder_listener.blood
+  s_f0342fe22f5b86::t_5b621c4577b6b9 52-53
+srtla-send/event_loop.blood
+  s_f0342fe22f5b86::t_d257a8e418a1ba 40-41,259,285,287,289-291,298-311,335
+srtla-send/flush.blood
+  s_f0342fe22f5b86::t_f1c6a772400656 6,8-10,12-18,23,39,75
+srtla-send/flush_tests.blood
+  s_f0342fe22f5b86::t_7983524efd2773 57,61-62,75
+srtla-send/housekeeping.blood
+  s_f0342fe22f5b86::t_b50b458fdbe681 18,21-24,77,83,86-89,91-96
+srtla-send/housekeeping_tests.blood
+  s_f0342fe22f5b86::t_d901dfa6cb199d 56-178,189-217
+srtla-send/interface.blood
+  s_f0342fe22f5b86::t_a796190ed6c192 26-27
+srtla-send/lookups.blood
+  s_f0342fe22f5b86::t_52ea67d5b9cc58 16-17,25
+srtla-send/lookups_tests.blood
+  s_f0342fe22f5b86::t_31c0fec2dfa07d 71,85-86
+srtla-send/packets.blood
+  s_f0342fe22f5b86::t_4f4f3eb2313d98 37-40,92-94,96
+srtla-send/rehome.blood
+  s_f0342fe22f5b86::t_b9e50dd7ecca02 76,98,101-104,107,116-117
+srtla-send/rehome_tests.blood
+  s_f0342fe22f5b86::t_e813bc534e7259 53-77,93,99
+srtla-send/reload.blood
+  s_f0342fe22f5b86::t_04aa27d0e97ce2 8,10-12,49-60,65,67-68,70-73,75-80,82-83,85-86,88,91-92,97,103,107,117
+srtla-send/reload_tests.blood
+  s_f0342fe22f5b86::t_9e5ccf1402b16b 19,34,37,42,48-49,51,61,63-75,87,89,93,95,99-102,105
+srtla-send/socket_failure.blood
+  s_f0342fe22f5b86::t_272d1b5e5775ec 10-11,37
+srtla-send/socket_failure_tests.blood
+  s_f0342fe22f5b86::t_5435cf4a2da1ff 31
+srtla-send/startup.blood
+  s_f0342fe22f5b86::t_c60cf45482dbd0 82
+srtla-send/startup_tests.blood
+  s_f0342fe22f5b86::t_46221f4c729d16 23,30
+srtla-send/stats.blood
+  s_f0342fe22f5b86::t_f10f2200f03ab7 18-20,72-73,76,167-168
+srtla-send/stats_tests.blood
+  s_f0342fe22f5b86::t_8125685569312b 38-39,54,58
+srtla-send/uplink_socket.blood
+  s_f0342fe22f5b86::t_7a5c5e7b1a150f 45-46,54-55,57-72,121
+srtla-send/uplink_socket_tests.blood
+  s_f0342fe22f5b86::t_29a482415d3f1a 23,29,95,97,110,124,145,157
+srtla-send/uplinks.blood
+  s_f0342fe22f5b86::t_6a2face4cff997 119-150
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "44f1f32b6597f8a8f882d092198caeea06125846",
+  "prompts": {},
+  "sessions": {
+    "s_f0342fe22f5b86": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_f0342fe22f5b86",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
