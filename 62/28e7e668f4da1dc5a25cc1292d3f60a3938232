@@ -1,0 +1,25 @@
+.github/actions/setup-blood/action.yml
+  s_24b0aec8f31436::t_e7ffe7dba8414f 7,10
+README.md
+  s_24b0aec8f31436::t_278c2ca4f7d109 24
+package.lock
+  s_24b0aec8f31436::t_de85c085306447 7-8,16-18
+workspace.blood
+  s_24b0aec8f31436::t_d6e1c284094e6b 5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6228e7e668f4da1dc5a25cc1292d3f60a3938232",
+  "prompts": {},
+  "sessions": {
+    "s_24b0aec8f31436": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_24b0aec8f31436",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
