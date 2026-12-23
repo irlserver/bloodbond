@@ -67,7 +67,7 @@ priv fn push_link_metrics(mut out: str, links: [LinkStats]) {
     }
     push_family(
         mut out, links, "weight", "gauge",
-        "operator link weight from the ips file, normalised so the lowest link is 1 (classic mode only)",
+        "operator link weight from the ips file, normalised so the lowest link is 1",
     ) { l => "${l.weight}" }
 }
 

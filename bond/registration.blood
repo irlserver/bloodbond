@@ -144,6 +144,9 @@ pub fn Registration.send_failed(mut r: Registration, conn_id: u64) {
     if r.pending_reg2 == .Some(conn_id) { r.end_reg1_wait(0) }
 }
 
+/// Whether the receiver has answered any registration since the start, or since `reset_for_rehome`.
+pub fn Registration.receiver_answered(r: Registration) -> bool { r.receiver_answered }
+
 /// Whether an answer to the link's REG1, or to its REG2 with a new id, may still be on its way. A new
 /// socket would throw it away.
 ///

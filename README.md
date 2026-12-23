@@ -70,7 +70,7 @@ Send SIGHUP to read the list again without interrupting the stream. A list with 
 | `--stall-min-in-flight <N>` | Backlog that makes a link a stall candidate. Default 32 packets. |
 | `--stall-ack-stale-ms <MS>` | Longest a link may go without proof of delivery. Default 3000. |
 | `--conn-timeout-ms <MS>` | Silence after which a link is rebuilt. Default 5000, between 1000 and 60000. Before that, a link that has been silent for about 1.5 s registers again on the same socket every second, in case a carrier NAT gave it a new address. The same registration finds out within about two seconds that the receiver has restarted. |
-| `--no-rehome` | Never follow the receiver's host name to a new address. |
+| `--no-rehome` | Never follow the receiver's host name to another address. |
 | `--listen-addr <IP>` | Address the encoder's port listens on. Default `::`, which is every interface. |
 | `--control-socket <PATH>` | Unix socket for [remote control](docs/CONTROL_PROTOCOL.md). |
 | `--priority-bind <ADDR:PORT>` | UDP port for [keyframe hints](docs/KEYFRAME_PRIORITY.md). |
@@ -91,7 +91,7 @@ Send SIGHUP to read the list again without interrupting the stream. A list with 
 - A link holds at most about one and a half times what it delivers in a round trip. Above that it is full and the next link gets the packet. A late or lossy link only takes what the others have no room for.
 - Keyframes and retransmissions go over the best link available. A retransmission never takes the link that lost the packet, if there is another.
 
-If every link has been dead for ten seconds and the receiver's host name points somewhere new, the whole bond moves there and registers again.
+If every link has been dead for ten seconds and the receiver's host name points somewhere new, the whole bond moves there and registers again. An address that has never answered, for example because DNS lists a dead one first, gives way to the next address of the name about every ten seconds.
 
 ## Differences from the Rust version
 

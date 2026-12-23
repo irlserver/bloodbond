@@ -7,12 +7,20 @@
 /// or empty lookup is not a move, and neither is a reordered answer that still lists an address in
 /// use.
 ///
+/// Those rules protect an address that works from a short outage. One that has never answered has
+/// nothing to protect: DNS may list a dead address first. Until the receiver first answers, the bond
+/// therefore moves on to the next address in the answer about every ten seconds.
+///
 /// On the wire a move looks exactly like a sender that has just started.
 namespace srtla_send
 
 priv const REHOME_LOG: str = "srtla_send::sender::rehome"
 /// Also limits the lookups, which a dead bond would otherwise make every second.
 pub const REHOME_MIN_INTERVAL_MS: u64 = 60_000
+/// The same limit while the receiver has never answered. With several addresses this is about how long
+/// each one gets, and a bond that starts without coverage must not stay on a dead one for a minute after
+/// coverage returns.
+const UNANSWERED_INTERVAL_MS: u64 = 10_000
 
 @derive(Copy)
 pub struct RehomeGate {
@@ -27,11 +35,13 @@ pub fn RehomeGate.new(enabled: bool) -> RehomeGate { RehomeGate { enabled } }
 
 pub fn RehomeGate.is_asking(g: RehomeGate) -> bool { g.asking is .Some }
 
-/// Whether a lookup should go out now for a bond dead for `dead_for_ms`.
-pub fn RehomeGate.claim(mut g: RehomeGate, dead_for_ms: u64, now_ms: u64) -> bool {
+/// Whether a lookup should go out now for a bond dead for `dead_for_ms`. `answered` is whether the
+/// receiver has ever answered at the address in use.
+pub fn RehomeGate.claim(mut g: RehomeGate, dead_for_ms: u64, answered: bool, now_ms: u64) -> bool {
     if !g.enabled || g.asking is .Some { return false }
     let waited_ms = now_ms.saturating_sub(g.last_probe_ms ?? 0)
-    if g.last_probe_ms is .Some && waited_ms < REHOME_MIN_INTERVAL_MS { return false }
+    let interval_ms = if answered { REHOME_MIN_INTERVAL_MS } else { UNANSWERED_INTERVAL_MS }
+    if g.last_probe_ms is .Some && waited_ms < interval_ms { return false }
     g.last_probe_ms = .Some(now_ms)
     g.asking = .Some(dead_for_ms)
     true
@@ -48,7 +58,11 @@ pub fn Uplinks.rehome(
     let dead_for_ms = std.mem.take(mut gate.asking) ?? 0
     let pinned = u.pinned_remotes()
     if fresh.is_empty() || pinned.is_empty() { return false }
-    if !receiver_moved(pinned, fresh) {
+    let (reason, targets) = if receiver_moved(pinned, fresh) {
+        ("no longer resolves to", fresh.to_vec())
+    } else if !u.registration.receiver_answered() && next_addresses(pinned, fresh) is .Some(next) {
+        ("has never answered at", move next)
+    } else {
         std.Log.log(
             .Debug
             REHOME_LOG
@@ -56,9 +70,9 @@ pub fn Uplinks.rehome(
         )
         return false
     }
-    let answers = join_addresses(fresh)
+    let answers = join_addresses(targets)
     // Moving anyway would drop every link and leave nothing to move back later.
-    if !u.links.any({ l => can_reach(fresh, l.local_ip) }) {
+    if !u.links.any({ l => can_reach(targets, l.local_ip) }) {
         std.Log.log(
             .Warn
             REHOME_LOG
@@ -69,13 +83,28 @@ pub fn Uplinks.rehome(
     std.Log.log(
         .Warn
         REHOME_LOG
-        "re-homing the whole bond: ${u.host} no longer resolves to ${pinned[0]} and every uplink has been down for ${dead_for_ms}ms; moving ${u.links.len()} uplink(s) to [$answers] and re-registering from scratch"
+        "re-homing the whole bond: ${u.host} $reason ${pinned[0]} and every uplink has been down for ${dead_for_ms}ms; moving ${u.links.len()} uplink(s) to [$answers] and re-registering from scratch"
     )
-    u.repoint(mut poller, fresh)
+    u.repoint(mut poller, targets)
     u.registration.reset_for_rehome(random_tail())
     u.rebuild_all(mut poller, now_ms)
     gate.moves += 1
     true
+}
+
+/// For each address in `pinned`, the one after it among the `fresh` answers of its family, starting over
+/// at the end. `.None` if there is no other address to try.
+priv fn next_addresses(pinned: [std.sys.SocketAddr], fresh: [std.sys.SocketAddr]) -> Option<Vec<std.sys.SocketAddr>> {
+    let next: Vec<std.sys.SocketAddr> = []
+    for p in pinned {
+        let family: Vec<std.sys.SocketAddr> = []
+        for a in fresh {
+            if a.is_v4() == p.is_v4() && !family.contains(a) { family.push(a) }
+        }
+        let after = if family.find_index({ a => a == p }) is .Some(i) { i + 1 } else { 0 }
+        next.push(if family.is_empty() { p } else { family[after % family.len()] })
+    }
+    if next == pinned { .None } else { .Some(next) }
 }
 
 /// Points every link at the first answer in its own address family. A link without one is dropped:

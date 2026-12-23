@@ -31,7 +31,7 @@ pub fn Uplinks.housekeeping(
     if u.registration.has_connected { housekeeping_log(.Error, "warning: no available connections") }
     let dead_for_ms = now_ms.saturating_sub(outage_since ?? now_ms)
     if dead_for_ms <= GLOBAL_TIMEOUT_MS || gate.is_asking() { return }
-    if !u.links.is_empty() && gate.claim(dead_for_ms, now_ms) {
+    if !u.links.is_empty() && gate.claim(dead_for_ms, u.registration.receiver_answered(), now_ms) {
         lookups.start(u.host, u.port, .Rehome, now_ms)
         return
     }
