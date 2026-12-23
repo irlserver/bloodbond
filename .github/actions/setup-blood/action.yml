@@ -4,10 +4,10 @@ description: Install the pinned Blood toolchain
 inputs:
   version:
     description: Blood release to install
-    default: "0.0.19"
+    default: "0.0.20"
   installer-ref:
     description: Commit of anomalyco/blood the installer script is taken from
-    default: 2d107f137191b2c89b36998034017627a48fbf34
+    default: aca318dd3399d2e5fd63f1c4ac201eb34419c615
 
 runs:
   using: composite

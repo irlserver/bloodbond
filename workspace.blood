@@ -2,4 +2,5 @@
 /// `srtla-send` owns the sockets, the clock and the command line.
 Workspace {
     members: ["wire", "bond", "srtla-send", "oracle"]
+    toolchain: "0.0.20"
 }
