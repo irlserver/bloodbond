@@ -1,0 +1,19 @@
+tests/end_to_end.py
+  s_ab5891d52a48f6::t_72ec916ddd77a7 11,34-38,40-46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8b06c605fda59add5b46f4b1bfd2ebcc469e42c2",
+  "prompts": {},
+  "sessions": {
+    "s_ab5891d52a48f6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_ab5891d52a48f6",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
