@@ -1,0 +1,21 @@
+.github/workflows/ci.yml
+  s_2daebc6958e066::t_1dbf27b962262d 79-82
+oracle/README.md
+  s_2daebc6958e066::t_d27d1972b6b2e9 3,17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "32b367cb08e10e7cbb564191cbfc2e4f6472357b",
+  "prompts": {},
+  "sessions": {
+    "s_2daebc6958e066": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_2daebc6958e066",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
