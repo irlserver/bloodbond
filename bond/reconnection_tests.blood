@@ -60,14 +60,13 @@ test "a registration probe goes out every second between slow rebuilds" {
         r.mark_established("l", 1)
         for i in 0..4u64 {
             let now_ms = 10_000 + i * 1_000
-            assert r.should_attempt_reconnect(now_ms) && !r.should_probe(now_ms)
+            assert r.should_attempt_reconnect(now_ms) && !r.begin_probe(now_ms)
             r.record_attempt("l", now_ms)
         }
         for i in 1..5u64 {
             let now_ms = 13_000 + i * 1_000
-            assert !r.should_attempt_reconnect(now_ms) && r.should_probe(now_ms)
-            r.record_probe(now_ms)
-            assert !r.should_probe(now_ms + 100)
+            assert !r.should_attempt_reconnect(now_ms) && r.begin_probe(now_ms)
+            assert !r.begin_probe(now_ms + 100)
         }
         assert r.should_attempt_reconnect(18_000)
     }
@@ -75,5 +74,23 @@ test "a registration probe goes out every second between slow rebuilds" {
 
 test "a link that never registered is not probed" {
     let r = Reconnection { reconnect_failure_count: 4 }
-    assert !r.should_probe(100_000)
+    assert !r.begin_probe(100_000)
+}
+
+test "a silent link registers again every second, in time for SRT" {
+    let r = Reconnection {}
+    let heard: u64 = 100_000
+    assert !r.begin_refresh(heard + 1_499, heard, 50.0)
+    let refreshes: Vec<u64> = []
+    for i in 0..5u64 {
+        let silence_ms = 700 + i * 1_000
+        if r.begin_refresh(heard + silence_ms, heard, 50.0) { refreshes.push(silence_ms) }
+    }
+    assert refreshes == [1_700, 2_700, 3_700, 4_700]
+}
+
+test "a slow link gets time for its keepalive echo" {
+    let r = Reconnection {}
+    assert !r.begin_refresh(102_500, 100_000, 800.0)
+    assert r.begin_refresh(102_600, 100_000, 800.0)
 }

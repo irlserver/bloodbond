@@ -63,12 +63,14 @@ test "an echo within the millisecond is proof, one from the future or too old is
 test "two timed echoes end warming, and so do five seconds" {
     provide { std.Log.Null } {
         let l = test_link(1_000_000)
+        l.connected = false
         l.on_registered(1_000_000)
         assert l.phase == Phase.Warming { rtt_probes: 0, entered_ms: 1_000_000 } && l.is_schedulable()
         l.handle_keepalive_echo(l.keepalive_packet(1_000_000), 1_000_040)
         assert l.phase == Phase.Warming { rtt_probes: 1, entered_ms: 1_000_000 }
         l.record_rtt_probe()
         assert l.phase == Phase.Live
+        l.connected = false
         l.on_registered(1_000_000)
         l.update_phase(1_004_999)
         assert l.phase is .Warming
@@ -205,6 +207,31 @@ test "attempts are recorded when they are due" {
         assert l.reconnection.reconnect_failure_count == 1 && !l.try_begin_probe(1_011_000)
         for i in 1..4u64 { assert l.try_begin_reconnect(1_010_000 + i * 1_000) }
         assert l.try_begin_probe(1_014_000) && !l.try_begin_probe(1_014_100)
+    }
+}
+
+test "only a silent registered link registers again in place" {
+    let l = test_link(100_000)
+    assert !l.try_begin_refresh(101_000)
+    assert l.try_begin_refresh(102_000) && !l.try_begin_refresh(102_100)
+    assert l.try_begin_refresh(103_000)
+    // Once it has timed out it reconnects instead.
+    assert l.is_timed_out(105_000) && !l.try_begin_refresh(105_000)
+    let recovering = test_link(100_000)
+    recovering.mark_for_recovery()
+    assert !recovering.try_begin_refresh(102_000)
+}
+
+test "registering again in place keeps the state of the link" {
+    provide { std.Log.Null } {
+        let l = test_link(100_000)
+        for seq in 1..6i32 { l.register_packet(seq, 100_000) }
+        l.window = 7_000
+        l.congestion.nak_count = 3
+        l.on_registered(102_000)
+        assert l.last_received == Option.Some(102_000) && l.phase == Phase.Live
+        assert l.in_flight_packets == 5 && l.packet_log.len() == 5
+        assert l.window == 7_000 && l.congestion.nak_count == 3
     }
 }
 

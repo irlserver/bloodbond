@@ -164,7 +164,7 @@ jobs:
           # signal and reads it from a signalfd, so it is listed as blocked instead of caught.
           grep -q '"SigCgt:"' tests/signal_shutdown.rs
           sed -i 's/"SigCgt:"/"SigBlk:"/' tests/signal_shutdown.rs
-          cargo test --locked --no-run --test 'netns_*' --test startup_bind_ordering --test signal_shutdown \
+          cargo test --locked --no-run --test 'netns_*' --test startup_bind_ordering --test signal_shutdown --test nat_rebind \
             --message-format json >"${RUNNER_TEMP}/tests.json"
           jq -r 'select(.profile.test == true and .executable != null) | .executable' "${RUNNER_TEMP}/tests.json" |
             sort -u >"${RUNNER_TEMP}/tests.txt"

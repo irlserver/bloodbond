@@ -41,9 +41,11 @@ fn log_an_eventful_life() needs { std.Log } {
     l.congestion.nak_burst_count = 0
     l.update_phase(119_000)
     let _ = l.try_begin_reconnect(130_000)
+    l.connected = false
     l.on_registered(130_100)
     l.record_rtt_probe()
     l.record_rtt_probe()
+    l.connected = false
     l.on_registered(131_000)
     l.update_phase(136_000)
     l.reconnection = Reconnection {}

@@ -50,6 +50,7 @@ class Receiver(threading.Thread):
         self.id = None
         self.links = []
         self.muted = set()
+        self.forget = False
         self.data = collections.Counter()
         self.seen = []
         self.pending = collections.defaultdict(list)
@@ -80,7 +81,12 @@ class Receiver(threading.Thread):
         data, addr = self.sock.recvfrom(2048)
         if addr in self.muted:
             return
+        if self.forget:
+            self.links, self.forget = [], False
         kind = struct.unpack(">H", data[:2])[0]
+        # srtla_rec drops everything else from an address that has not registered.
+        if kind not in (REG1, REG2) and addr not in self.links:
+            return
         if not kind & 0x8000:
             if self.random.random() < self.loss:
                 return
@@ -116,8 +122,9 @@ class Receiver(threading.Thread):
 
 
 class Bench:
-    def __init__(self, binary, links=3, loss=0.0, args=(), env=None):
+    def __init__(self, binary, links=3, loss=0.0, latency=400, args=(), env=None):
         self.dir = tempfile.TemporaryDirectory()
+        self.latency = latency
         self.local, self.srt = free_port(), free_port()
         self.metrics = free_port(socket.SOCK_STREAM)
         self.control = os.path.join(self.dir.name, "c.sock")
@@ -127,7 +134,7 @@ class Bench:
         self.received = open(os.path.join(self.dir.name, "out"), "w+b")
         self.log = open(os.path.join(self.dir.name, "log"), "w+")
         self.sink = subprocess.Popen(
-            ["srt-live-transmit", "-q", "-chunk:1316", f"srt://127.0.0.1:{self.srt}?mode=listener&latency=400", "file://con"],
+            ["srt-live-transmit", "-q", "-chunk:1316", f"srt://127.0.0.1:{self.srt}?mode=listener&latency={latency}", "file://con"],
             stdout=self.received, stderr=subprocess.DEVNULL)
         time.sleep(0.3)
         self.receiver = Receiver(self.srt, loss)
@@ -162,7 +169,7 @@ class Bench:
         feed = free_port()
         source = subprocess.Popen(
             ["srt-live-transmit", "-q", "-chunk:1316", f"udp://127.0.0.1:{feed}?mode=listener",
-             f"srt://127.0.0.1:{self.local}?mode=caller&latency=400"],
+             f"srt://127.0.0.1:{self.local}?mode=caller&latency={self.latency}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.children.append(source)
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -266,6 +273,26 @@ def link_dies(binary):
         b.close()
 
 
+def nat_rebind(binary):
+    """A NAT gives every link a new outside address, so the receiver knows none of them any more."""
+    # Longer than the links need to come back, so SRT can repair the gap if the session survives.
+    b = Bench(binary, latency=3500)
+    try:
+        b.wait("registration", registered(b))
+        before = set(b.receiver.links)
+
+        def forget():
+            b.receiver.forget = True
+
+        sent, got, equal = b.stream(9, 3, during=forget)
+        assert equal, f"new addresses damaged the stream: sent {sent} got {got}"
+        assert set(b.receiver.links) == before, "the links must keep their sockets"
+        assert [kind for kind, _ in b.receiver.seen].count("REG1") == 1, "the bond must keep its id"
+        return f"{got} bytes intact, links registered again in place"
+    finally:
+        b.close()
+
+
 def reload_ips(binary):
     b = Bench(binary, links=1)
     try:
@@ -306,7 +333,7 @@ def startup(binary):
         b.close()
 
 
-SCENARIOS = [clean_stream, classic_mode, lossy_stream, link_dies, reload_ips, startup]
+SCENARIOS = [clean_stream, classic_mode, lossy_stream, link_dies, nat_rebind, reload_ips, startup]
 
 
 def main():
