@@ -1,0 +1,35 @@
+README.md
+  s_b1dacaa763a76f::t_dc9c0533e7864b 73,94
+UPSTREAM
+  s_b1dacaa763a76f::t_bc8222c9ea9e76 1
+bond/registration.blood
+  s_b1dacaa763a76f::t_30211610a3b4b9 147-149
+srtla-send/bond_bench_tests.blood
+  s_b1dacaa763a76f::t_60bebb9c99eebe 70-74
+srtla-send/housekeeping.blood
+  s_b1dacaa763a76f::t_bde95ffba53857 34
+srtla-send/metrics.blood
+  s_b1dacaa763a76f::t_7f478fb8d15bbf 70
+srtla-send/metrics_tests.blood
+  s_b1dacaa763a76f::t_76ba03165191ff 54
+srtla-send/rehome.blood
+  s_b1dacaa763a76f::t_ba574a43ab4d7c 10-13,20-23,38-40,43-44,61-65,73,75,86,88,95-109
+srtla-send/rehome_tests.blood
+  s_b1dacaa763a76f::t_689e35e86791d0 13-21,23-53,119,133,141,147,162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3cdc9bebed7e1adbb305e703faff3ac39e053818",
+  "prompts": {},
+  "sessions": {
+    "s_b1dacaa763a76f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_b1dacaa763a76f",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
