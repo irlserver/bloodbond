@@ -2,7 +2,7 @@
 
 1. Set `BUILD_VERSION` in `srtla-send/build_info.blood` and commit it.
 2. Read the coming release notes with `scripts/changelog.sh HEAD`. They are made from the commit subjects, which follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
-3. Tag and push: `git tag vX.Y.Z && git push origin main vX.Y.Z`.
+3. Tag and push: `git tag -m vX.Y.Z vX.Y.Z && git push origin main vX.Y.Z`.
 4. The Release workflow builds both packages, tests them and creates a draft. It stops if the tag and `BUILD_VERSION` differ.
 5. Install a package on a real device and stream through it. Then read the notes and publish the draft.
 
