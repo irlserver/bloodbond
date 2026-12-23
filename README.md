@@ -56,9 +56,9 @@ Each uplink is chosen by its source address, so on Linux you need [source routin
 
 ### The uplink list
 
-One `<ip>[ <weight>]` per line. The weight is a whole number from 1 to 10 and gives a link a larger share in classic mode. Enhanced mode ignores it.
+One `<ip>[ <weight>]` per line. The weight is a whole number from 1 to 10 and gives a link a larger share. In enhanced mode a full link still overflows onto the others, whatever their weight.
 
-Send SIGHUP to read the list again without interrupting the stream. A list with no valid address is refused, and the links you have stay up.
+Send SIGHUP to read the list again without interrupting the stream. A list with no valid address is refused, and so is one whose addresses cannot carry a single link. The links you have then stay up.
 
 ### Options
 
@@ -69,7 +69,7 @@ Send SIGHUP to read the list again without interrupting the stream. A list with 
 | `--no-stall-deselect` | Keep using links that show no sign of delivering. |
 | `--stall-min-in-flight <N>` | Backlog that makes a link a stall candidate. Default 32 packets. |
 | `--stall-ack-stale-ms <MS>` | Longest a link may go without proof of delivery. Default 3000. |
-| `--conn-timeout-ms <MS>` | Silence after which a link is rebuilt. Default 5000, between 1000 and 60000. Before that, a link that has been silent for about 1.5 s registers again on the same socket every second, in case a carrier NAT gave it a new address. |
+| `--conn-timeout-ms <MS>` | Silence after which a link is rebuilt. Default 5000, between 1000 and 60000. Before that, a link that has been silent for about 1.5 s registers again on the same socket every second, in case a carrier NAT gave it a new address. The same registration finds out within about two seconds that the receiver has restarted. |
 | `--no-rehome` | Never follow the receiver's host name to a new address. |
 | `--listen-addr <IP>` | Address the encoder's port listens on. Default `::`, which is every interface. |
 | `--control-socket <PATH>` | Unix socket for [remote control](docs/CONTROL_PROTOCOL.md). |
@@ -88,7 +88,8 @@ Send SIGHUP to read the list again without interrupting the stream. A list with 
 - A recent loss halves the score. It recovers within about eight seconds, and a burst of losses costs more.
 - A link that stops proving delivery is held out, tested with copies of real packets, and let back in once those arrive.
 - A link that is far later than the rest, or losing a lot, is held out in the same way.
-- Keyframes and retransmissions go over the best link available.
+- A link holds at most about one and a half times what it delivers in a round trip. Above that it is full and the next link gets the packet. A late or lossy link only takes what the others have no room for.
+- Keyframes and retransmissions go over the best link available. A retransmission never takes the link that lost the packet, if there is another.
 
 If every link has been dead for ten seconds and the receiver's host name points somewhere new, the whole bond moves there and registers again.
 
