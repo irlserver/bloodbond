@@ -1,0 +1,21 @@
+srtla-send/event_loop.blood
+  s_066abb5c7f5994::t_fd44f1892db381 81-92
+tests/end_to_end.py
+  s_066abb5c7f5994::t_0579d556320087 328-337
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ea453c6135aa6526da0a3f7e74c3dc8eb1ff2220",
+  "prompts": {},
+  "sessions": {
+    "s_066abb5c7f5994": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_066abb5c7f5994",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
