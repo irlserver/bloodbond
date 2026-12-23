@@ -1,0 +1,45 @@
+.github/workflows/ci.yml
+  s_461b358cdcdf5a::t_6b690435e53eb2 167
+README.md
+  s_461b358cdcdf5a::t_48c796993abb13 72
+UPSTREAM
+  s_461b358cdcdf5a::t_c4b315db00d0f0 1
+bond/link_life.blood
+  s_461b358cdcdf5a::t_311d26adadec4a 143-151,163-166,168-174
+bond/link_life_tests.blood
+  s_461b358cdcdf5a::t_9b310ebb489de0 66,73,213-237
+bond/link_tests.blood
+  s_461b358cdcdf5a::t_c6e119e7100d7e 44,48
+bond/reconnection.blood
+  s_461b358cdcdf5a::t_6680ddd5d9720b 8-12,24-29,46,101-103,105-114,117-123
+bond/reconnection_tests.blood
+  s_461b358cdcdf5a::t_aacb4f9e071204 63,68-69,77-95
+bond/registration.blood
+  s_461b358cdcdf5a::t_4d9b5171f00449 108
+oracle/main.blood
+  s_461b358cdcdf5a::t_cf79d1f2ea960a 102-105
+oracle/rust/src/main.rs
+  s_461b358cdcdf5a::t_17a73d2df58949 256-259
+srtla-send/housekeeping.blood
+  s_461b358cdcdf5a::t_10c6e200f9f102 108,167-179
+srtla-send/housekeeping_tests.blood
+  s_461b358cdcdf5a::t_bd8477b2f28805 56-74
+tests/end_to_end.py
+  s_461b358cdcdf5a::t_9f10f400897353 53,84-85,87-89,125,127,137,172,276-295,336
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4d924a66f5916f1e7a6d54d1cae49a9a39ca2f3b",
+  "prompts": {},
+  "sessions": {
+    "s_461b358cdcdf5a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_461b358cdcdf5a",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
