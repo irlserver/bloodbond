@@ -1,5 +1,7 @@
 # bloodbond
 
+[![BloodPkg](https://bloodpkg.org/badge/irlserver/bloodbond.svg)](https://bloodpkg.org/pkg/irlserver/bloodbond/)
+
 [![CI](https://github.com/irlserver/bloodbond/actions/workflows/ci.yml/badge.svg)](https://github.com/irlserver/bloodbond/actions/workflows/ci.yml)
 
 An SRTLA bonding sender written in [Blood](https://github.com/anomalyco/blood). It takes an [SRT](https://github.com/Haivision/srt/) stream from your encoder and spreads it over several network links, usually mobile modems, to an SRTLA receiver that puts it back together.
